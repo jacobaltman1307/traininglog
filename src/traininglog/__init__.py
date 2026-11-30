@@ -10,7 +10,12 @@ from .sdk.league import (
     log_plasticity,
     log_rating,
 )
-from .sdk.meta import import_meta_games_ndjson, log_card_catalog, log_meta_games
+from .sdk.meta import (
+    import_meta_games_ndjson,
+    log_artifact_catalog,
+    log_card_catalog,
+    log_meta_games,
+)
 from .sdk.replays import log_card_stats, log_distribution, log_replay
 from .sdk.run import Command, Run, SummaryWriter, init, sync
 
@@ -22,6 +27,7 @@ __all__ = [
     "import_league_db",
     "import_meta_games_ndjson",
     "init",
+    "log_artifact_catalog",
     "log_card_catalog",
     "log_card_stats",
     "log_checkpoint",

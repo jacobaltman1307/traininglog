@@ -7,6 +7,7 @@ import {
 } from "../api.js";
 import { QuadrantChart } from "../components/quadrant_chart.js";
 import { UPlotChart } from "../uplot_chart.js";
+import { ArtifactsMetaPanel, LoadoutsMetaPanel } from "./meta_artifacts_panel.js";
 import { html, useEffect, useMemo, useState } from "../../vendor/ui.mjs";
 
 function signedStyle(val, thresh = 0.015) {
@@ -67,10 +68,12 @@ export function MetaView({
   theme,
   queryStr = "",
   onOpenCard,
+  onOpenArtifact,
   onSyncQuery,
 }) {
   const initParams = useMemo(() => new URLSearchParams(queryStr || ""), []);
 
+  const [entity, setEntity] = useState(initParams.get("entity") || "cards");
   const [subTab, setSubTab] = useState(initParams.get("tab") || "overview");
   const [project, setProject] = useState(initParams.get("project") || "");
   const [source, setSource] = useState(initParams.get("source") || "");
@@ -83,6 +86,8 @@ export function MetaView({
   const [minGames, setMinGames] = useState(initParams.get("min_games") || "10");
   const [faction, setFaction] = useState(initParams.get("faction") || "");
   const [cardType, setCardType] = useState(initParams.get("card_type") || "");
+  const [artifactLevel, setArtifactLevel] = useState(initParams.get("artifact_level") || "");
+  const [domain, setDomain] = useState(initParams.get("domain") || "");
   const [search, setSearch] = useState(initParams.get("q") || "");
 
   const [quadrantMetric, setQuadrantMetric] = useState("drawn_wpa");
@@ -92,6 +97,9 @@ export function MetaView({
   const [filtersMeta, setFiltersMeta] = useState(null);
   const [overview, setOverview] = useState({ kpis: {}, cards: [] });
   const [loading, setLoading] = useState(true);
+  const [artifactCount, setArtifactCount] = useState(0);
+  const [loadoutCount, setLoadoutCount] = useState(0);
+  const [refreshNonce, setRefreshNonce] = useState(0);
 
   const [synLevel, setSynLevel] = useState("played");
   const [synSearch, setSynSearch] = useState("");
@@ -104,7 +112,7 @@ export function MetaView({
   const [trendMetric, setTrendMetric] = useState("drawn_wpa");
   const [trendsMap, setTrendsMap] = useState({});
 
-  function buildApiParams({ includeMinGames = true, includeCatalog = true } = {}) {
+  function buildApiParams({ includeMinGames = true, includeCatalog = true, forEntity = entity } = {}) {
     const qs = new URLSearchParams();
     if (project) qs.set("project", project);
     if (source) qs.set("source", source);
@@ -121,14 +129,20 @@ export function MetaView({
     }
     if (includeMinGames) qs.set("min_games", String(Number(minGames) || 0));
     if (includeCatalog) {
-      if (faction) qs.set("faction", faction);
-      if (cardType) qs.set("card_type", cardType);
+      if (forEntity === "cards") {
+        if (faction) qs.set("faction", faction);
+        if (cardType) qs.set("card_type", cardType);
+      } else if (forEntity === "artifacts") {
+        if (artifactLevel) qs.set("artifact_level", artifactLevel);
+        if (domain) qs.set("domain", domain);
+      }
     }
     return qs;
   }
 
   function buildShareableQuery() {
     const qs = buildApiParams({ includeMinGames: true, includeCatalog: true });
+    if (entity !== "cards") qs.set("entity", entity);
     if (subTab !== "overview") qs.set("tab", subTab);
     if (skillMode !== "all") {
       qs.set("skill", skillMode);
@@ -143,6 +157,7 @@ export function MetaView({
       onSyncQuery(buildShareableQuery());
     }
   }, [
+    entity,
     subTab,
     project,
     source,
@@ -155,6 +170,8 @@ export function MetaView({
     minGames,
     faction,
     cardType,
+    artifactLevel,
+    domain,
     search,
   ]);
 
@@ -236,8 +253,9 @@ export function MetaView({
   }, [project]);
 
   useEffect(() => {
-    loadOverview();
+    if (entity === "cards") loadOverview();
   }, [
+    entity,
     project,
     source,
     manifestHash,
@@ -252,9 +270,11 @@ export function MetaView({
   ]);
 
   useEffect(() => {
+    if (entity !== "cards") return;
     if (subTab === "synergies") loadSynergies();
     if (subTab === "patch_diff") loadPatchDiffAndTrends();
   }, [
+    entity,
     subTab,
     project,
     source,
@@ -284,9 +304,14 @@ export function MetaView({
       }
       inFlight = true;
       try {
-        const tasks = [loadFilters(), loadOverview()];
-        if (subTab === "synergies") tasks.push(loadSynergies());
-        if (subTab === "patch_diff") tasks.push(loadPatchDiffAndTrends());
+        const tasks = [loadFilters()];
+        if (entity === "cards") {
+          tasks.push(loadOverview());
+          if (subTab === "synergies") tasks.push(loadSynergies());
+          if (subTab === "patch_diff") tasks.push(loadPatchDiffAndTrends());
+        } else {
+          setRefreshNonce((n) => n + 1);
+        }
         await Promise.all(tasks);
       } finally {
         inFlight = false;
@@ -316,7 +341,7 @@ export function MetaView({
       if (timer) clearTimeout(timer);
       close();
     };
-  }, [subTab, project, source, manifestHash]);
+  }, [entity, subTab, project, source, manifestHash]);
 
   function toggleSort(col) {
     if (sortBy === col) {
@@ -329,6 +354,10 @@ export function MetaView({
 
   function openDossier(cardKey) {
     if (onOpenCard) onOpenCard(cardKey, buildShareableQuery());
+  }
+
+  function openArtifactDossier(artifactKey) {
+    if (onOpenArtifact) onOpenArtifact(artifactKey, buildShareableQuery());
   }
 
   const sortedCards = useMemo(() => {
@@ -377,32 +406,70 @@ export function MetaView({
   }, [trendsMap, trendMetric]);
 
   const filterQueryForExport = buildApiParams().toString();
+  const baseQueryNoCat = buildApiParams({ includeMinGames: false, includeCatalog: false }).toString();
   const kpis = overview.kpis || {};
   const hasCatalogData = (filtersMeta?.factions || []).length > 0 || (filtersMeta?.card_types || []).length > 0;
+  const hasArtifactCatalog = (filtersMeta?.artifact_domains || []).length > 0 || (filtersMeta?.artifact_levels || []).length > 0;
+  const hasArtifactGames = (filtersMeta?.total_artifact_games || 0) > 0;
   const hasCriticData = (kpis.critic_coverage_pct || 0) > 0;
+
+  const exportCsvHref =
+    entity === "artifacts"
+      ? withTokenQuery(`/api/meta/artifacts/export?kind=artifacts&format=csv&${filterQueryForExport}`)
+      : entity === "loadouts"
+        ? withTokenQuery(`/api/meta/artifacts/export?kind=loadouts&format=csv&${filterQueryForExport}`)
+        : withTokenQuery(`/api/meta/export?format=csv&${filterQueryForExport}`);
+  const exportJsonHref =
+    entity === "artifacts"
+      ? withTokenQuery(`/api/meta/artifacts/export?kind=artifacts&format=json&${filterQueryForExport}`)
+      : entity === "loadouts"
+        ? withTokenQuery(`/api/meta/artifacts/export?kind=loadouts&format=json&${filterQueryForExport}`)
+        : withTokenQuery(`/api/meta/export?format=json&${filterQueryForExport}`);
+  const exportPrefix =
+    entity === "artifacts" ? "meta_artifacts" : entity === "loadouts" ? "meta_loadouts" : "meta_cards";
+
+  const headerTitle =
+    entity === "artifacts"
+      ? `Artifact Meta & Unlock Explorer (${artifactCount})`
+      : entity === "loadouts"
+        ? `Artifact Loadouts & Matchups (${loadoutCount})`
+        : `Card Meta & Balance Explorer (${sortedCards.length})`;
+
+  const headerSubtitle =
+    entity === "artifacts"
+      ? "Dual Unlock WPA (Empirical, Survival-Adjusted & Critic), Joint Ridge Impact, Prerequisite Cascades & Card↔Artifact Synergy"
+      : entity === "loadouts"
+        ? "3-Artifact L1/L2/L3 Loadout Win Rates, Unlock Cascades & Head-to-Head Matchup Matrix"
+        : "Dual WPA, Regression Impact, Meta WAR, Multi-Level Synergy & 4-Lane Preference across League and Player matches";
 
   return html`
     <div class="stack">
       <div class="space-between" style="flex-wrap:wrap; gap:8px;">
         <div>
-          <h2 style="margin:0; font-size:17px;">Card Meta & Balance Explorer (${sortedCards.length})</h2>
-          <div class="muted" style="font-size:12px;">
-            Dual WPA, Regression Impact, Meta WAR, Multi-Level Synergy & 4-Lane Preference across League and Player matches
-          </div>
+          <h2 style="margin:0; font-size:17px;">${headerTitle}</h2>
+          <div class="muted" style="font-size:12px;">${headerSubtitle}</div>
         </div>
-        <div class="row">
-          <a
-            class="btn sm"
-            href=${withTokenQuery(`/api/meta/export?format=csv&${filterQueryForExport}`)}
-            download="meta_cards.csv"
-          >
+        <div class="row" style="gap:6px; flex-wrap:wrap;">
+          <div class="tabs" style="margin-bottom:0;">
+            ${[
+              ["cards", "Cards"],
+              ["artifacts", "Artifacts"],
+              ["loadouts", "Loadouts"],
+            ].map(
+              ([k, label]) => html`
+                <button
+                  class=${`tab-btn ${entity === k ? "active" : ""}`}
+                  onClick=${() => setEntity(k)}
+                >
+                  ${label}
+                </button>
+              `
+            )}
+          </div>
+          <a class="btn sm" href=${exportCsvHref} download=${`${exportPrefix}.csv`}>
             Export CSV
           </a>
-          <a
-            class="btn sm"
-            href=${withTokenQuery(`/api/meta/export?format=json&${filterQueryForExport}`)}
-            download="meta_cards.json"
-          >
+          <a class="btn sm" href=${exportJsonHref} download=${`${exportPrefix}.json`}>
             Export JSON
           </a>
         </div>
@@ -501,7 +568,7 @@ export function MetaView({
                   `
                 : null}
 
-          ${hasCatalogData
+          ${entity === "cards" && hasCatalogData
             ? html`
                 <select class="select" style="width:auto;" value=${faction} onChange=${(e) => setFaction(e.target.value)}>
                   <option value="">All Factions</option>
@@ -514,10 +581,29 @@ export function MetaView({
               `
             : null}
 
+          ${entity === "artifacts" && hasArtifactCatalog
+            ? html`
+                <select class="select" style="width:auto;" value=${artifactLevel} onChange=${(e) => setArtifactLevel(e.target.value)}>
+                  <option value="">All Levels</option>
+                  ${(filtersMeta?.artifact_levels?.length ? filtersMeta.artifact_levels : [1, 2, 3]).map(
+                    (lvl) => html`<option value=${String(lvl)}>Level ${lvl}</option>`
+                  )}
+                </select>
+                ${(filtersMeta?.artifact_domains || []).length > 0
+                  ? html`
+                      <select class="select" style="width:auto;" value=${domain} onChange=${(e) => setDomain(e.target.value)}>
+                        <option value="">All Domains</option>
+                        ${(filtersMeta?.artifact_domains || []).map((d) => html`<option value=${d}>${d}</option>`)}
+                      </select>
+                    `
+                  : null}
+              `
+            : null}
+
           <div style="flex:1; min-width:160px;">
             <input
               class="input"
-              placeholder="Search card name…"
+              placeholder=${entity === "artifacts" ? "Search artifact or domain…" : entity === "loadouts" ? "Search loadout artifact…" : "Search card name…"}
               value=${search}
               onInput=${(e) => setSearch(e.target.value)}
             />
@@ -535,7 +621,7 @@ export function MetaView({
           <label
             class="row muted"
             style="font-size:12px; gap:5px; cursor:pointer;"
-            title="Exclude 1v1 games where both players drew/played the same card from raw WR & WPA"
+            title="Exclude 1v1 mirror games from raw WR & WPA"
           >
             <input
               type="checkbox"
@@ -547,24 +633,62 @@ export function MetaView({
         </div>
       </div>
 
-      <div class="tabs">
-        ${[
-          ["overview", "Overview"],
-          ["synergies", "Synergies & Counters"],
-          ["patch_diff", "Patch Diff & Trends"],
-        ].map(
-          ([k, label]) => html`
-            <button
-              class=${`tab-btn ${subTab === k ? "active" : ""}`}
-              onClick=${() => setSubTab(k)}
-            >
-              ${label}
-            </button>
+      ${entity !== "loadouts"
+        ? html`
+            <div class="tabs">
+              ${[
+                ["overview", "Overview"],
+                ["synergies", "Synergies & Counters"],
+                ["patch_diff", "Patch Diff & Trends"],
+              ].map(
+                ([k, label]) => html`
+                  <button
+                    class=${`tab-btn ${subTab === k ? "active" : ""}`}
+                    onClick=${() => setSubTab(k)}
+                  >
+                    ${label}
+                  </button>
+                `
+              )}
+            </div>
           `
-        )}
-      </div>
+        : null}
 
-      ${subTab === "overview"
+      ${entity === "artifacts"
+        ? html`<${ArtifactsMetaPanel}
+            subTab=${subTab}
+            apiQueryStr=${filterQueryForExport}
+            baseQueryStr=${baseQueryNoCat}
+            project=${project}
+            source=${source}
+            mode=${mode}
+            excludeBots=${excludeBots}
+            excludeMirrors=${excludeMirrors}
+            filtersMeta=${filtersMeta}
+            patchA=${patchA}
+            patchB=${patchB}
+            setPatchA=${setPatchA}
+            setPatchB=${setPatchB}
+            search=${search}
+            theme=${theme}
+            refreshNonce=${refreshNonce}
+            onOpenArtifact=${openArtifactDossier}
+            onOpenCard=${openDossier}
+            onCountChange=${setArtifactCount}
+          />`
+        : null}
+
+      ${entity === "loadouts"
+        ? html`<${LoadoutsMetaPanel}
+            apiQueryStr=${filterQueryForExport}
+            search=${search}
+            refreshNonce=${refreshNonce}
+            onOpenArtifact=${openArtifactDossier}
+            onCountChange=${setLoadoutCount}
+          />`
+        : null}
+
+      ${entity === "cards" && subTab === "overview"
         ? html`
             <div class="metrics-grid">
               <div class="stat-box card">
@@ -736,7 +860,7 @@ export function MetaView({
           `
         : null}
 
-      ${subTab === "synergies"
+      ${entity === "cards" && subTab === "synergies"
         ? html`
             <div class="card stack">
               <div class="space-between" style="flex-wrap:wrap; gap:8px;">
@@ -745,6 +869,7 @@ export function MetaView({
                     ["played", "Both Played"],
                     ["same_lane", "Same Lane (4-Lane Combos)"],
                     ["deck", "Deck Co-Inclusion"],
+                    ...(hasArtifactGames ? [["card_artifact", "Card ↔ Artifact"]] : []),
                     ["counters", "Opponent Counters"],
                   ].map(
                     ([k, label]) => html`
@@ -777,7 +902,7 @@ export function MetaView({
                     const rows = (synData.positive || []).filter((r) => {
                       if (!q) return true;
                       const a = (r.card_a || r.card || "").toLowerCase();
-                      const b = (r.card_b || r.opponent || "").toLowerCase();
+                      const b = (r.card_b || r.opponent || r.artifact_key || "").toLowerCase();
                       return a.includes(q) || b.includes(q);
                     });
                     if (rows.length === 0) return html`<div class="muted">No qualifying pairs yet.</div>`;
@@ -786,30 +911,40 @@ export function MetaView({
                         <table>
                           <thead>
                             <tr>
-                              <th>${synLevel === "counters" ? "Card → Opponent" : "Card Pair"}</th>
+                              <th>${synLevel === "counters" ? "Card → Opponent" : synLevel === "card_artifact" ? "Card + Artifact" : "Card Pair"}</th>
                               <th>Games</th>
                               <th>WR</th>
                               <th>Exp WR</th>
                               <th>Lift</th>
-                              <th>PMI</th>
+                              <th>${synLevel === "card_artifact" ? "Δ Unlock" : "PMI"}</th>
                             </tr>
                           </thead>
                           <tbody>
                             ${rows.slice(0, 25).map((r) => {
                               const a = r.card_a || r.card;
-                              const b = r.card_b || r.opponent;
+                              const b = r.card_b || r.opponent || r.artifact_key;
+                              const bLabel = synLevel === "card_artifact" ? (r.artifact_display_name || b) : b;
                               return html`
                                 <tr>
                                   <td>
                                     <a href="javascript:void(0)" onClick=${() => openDossier(a)}>${a}</a>
                                     <span class="muted"> ${synLevel === "counters" ? "vs" : "+"} </span>
-                                    <a href="javascript:void(0)" onClick=${() => openDossier(b)}>${b}</a>
+                                    <a
+                                      href="javascript:void(0)"
+                                      onClick=${() => (synLevel === "card_artifact" ? openArtifactDossier(b) : openDossier(b))}
+                                    >
+                                      ${bLabel}
+                                    </a>
                                   </td>
                                   <td class="mono">${r.games}</td>
                                   <td class="mono">${formatPct(r.win_rate)}</td>
                                   <td class="mono muted">${formatPct(r.expected_wr)}</td>
                                   <td class="mono" style=${signedStyle(r.lift, 0.01)}>${formatSignedPct(r.lift)}</td>
-                                  <td class="mono muted">${r.pmi != null ? r.pmi.toFixed(2) : "—"}</td>
+                                  <td class="mono muted">
+                                    ${synLevel === "card_artifact"
+                                      ? (r.unlock_rate_lift != null ? formatSignedPct(r.unlock_rate_lift) : "—")
+                                      : (r.pmi != null ? r.pmi.toFixed(2) : "—")}
+                                  </td>
                                 </tr>
                               `;
                             })}
@@ -829,7 +964,7 @@ export function MetaView({
                     const rows = (synData.negative || []).filter((r) => {
                       if (!q) return true;
                       const a = (r.card_a || r.card || "").toLowerCase();
-                      const b = (r.card_b || r.opponent || "").toLowerCase();
+                      const b = (r.card_b || r.opponent || r.artifact_key || "").toLowerCase();
                       return a.includes(q) || b.includes(q);
                     });
                     if (rows.length === 0) return html`<div class="muted">No qualifying anti-synergies/counters yet.</div>`;
@@ -838,7 +973,7 @@ export function MetaView({
                         <table>
                           <thead>
                             <tr>
-                              <th>${synLevel === "counters" ? "Card vs Counter" : "Card Pair"}</th>
+                              <th>${synLevel === "counters" ? "Card vs Counter" : synLevel === "card_artifact" ? "Card + Artifact" : "Card Pair"}</th>
                               <th>Games</th>
                               <th>WR</th>
                               <th>Exp WR</th>
@@ -848,13 +983,19 @@ export function MetaView({
                           <tbody>
                             ${rows.slice(0, 25).map((r) => {
                               const a = r.card_a || r.card;
-                              const b = r.card_b || r.opponent;
+                              const b = r.card_b || r.opponent || r.artifact_key;
+                              const bLabel = synLevel === "card_artifact" ? (r.artifact_display_name || b) : b;
                               return html`
                                 <tr>
                                   <td>
                                     <a href="javascript:void(0)" onClick=${() => openDossier(a)}>${a}</a>
                                     <span class="muted"> ${synLevel === "counters" ? "vs" : "+"} </span>
-                                    <a href="javascript:void(0)" onClick=${() => openDossier(b)}>${b}</a>
+                                    <a
+                                      href="javascript:void(0)"
+                                      onClick=${() => (synLevel === "card_artifact" ? openArtifactDossier(b) : openDossier(b))}
+                                    >
+                                      ${bLabel}
+                                    </a>
                                   </td>
                                   <td class="mono">${r.games}</td>
                                   <td class="mono">${formatPct(r.win_rate)}</td>
@@ -874,7 +1015,7 @@ export function MetaView({
           `
         : null}
 
-      ${subTab === "patch_diff"
+      ${entity === "cards" && subTab === "patch_diff"
         ? html`
             <div class="stack">
               <div class="card stack">

@@ -685,8 +685,107 @@ def _simulate_meta_games(
             c["health"] = 4
             c["text"] = "Restore 3 HP to adjacent ally. (Buffed)"
 
+    artifact_catalog_v1 = [
+        {
+            "artifact_key": "HeavyHammer",
+            "display_name": "Heavy Hammer",
+            "level": 1,
+            "domain": "Dwarven",
+            "unlock_text": "Unlocked by default",
+            "ability_value": 1,
+            "numeric_id": 201,
+            "text": "End of round 1 and round 5: Forge a random card in your hand",
+        },
+        {
+            "artifact_key": "PictureBook",
+            "display_name": "Picture Book",
+            "level": 1,
+            "domain": "Universal",
+            "unlock_text": "Unlocked by default",
+            "ability_value": 2,
+            "numeric_id": 204,
+            "text": "End of round 1: Draw 2",
+        },
+        {
+            "artifact_key": "InsuranceCard",
+            "display_name": "Insurance Card",
+            "level": 1,
+            "domain": "Universal",
+            "unlock_text": "Unlocked by default",
+            "ability_value": 2,
+            "numeric_id": 205,
+            "text": "When you play a 3 cost card, heal 2",
+        },
+        {
+            "artifact_key": "BlacksmithsLedger",
+            "display_name": "Blacksmith's Ledger",
+            "level": 2,
+            "domain": "Dwarven",
+            "unlock_event": "EventForge",
+            "unlock_amount": 2,
+            "unlock_scope": "Turn",
+            "prerequisites": [1],
+            "unlock_text": "Forge 2 times in a turn",
+            "ability_value": 1,
+            "numeric_id": 202,
+            "text": "The second time you Forge in a turn, draw 1 card",
+        },
+        {
+            "artifact_key": "HammerOfTheForge",
+            "display_name": "Hammer of the Forge",
+            "level": 3,
+            "domain": "Dwarven",
+            "unlock_event": "EventForge",
+            "unlock_amount": 5,
+            "unlock_scope": "Game",
+            "prerequisites": [1, 2],
+            "unlock_text": "Forge 5 times",
+            "ability_value": 2,
+            "numeric_id": 203,
+            "text": "Whenever you Forge, deal 2 damage to a random enemy",
+        },
+        {
+            "artifact_key": "BookOfLife",
+            "display_name": "Book of Life",
+            "level": 2,
+            "domain": "Heaven",
+            "unlock_event": "eventUnitDied",
+            "unlock_amount": 4,
+            "unlock_scope": "Game",
+            "prerequisites": [1],
+            "unlock_text": "Have 4 units you control die",
+            "ability_value": 1,
+            "ability_value_aux": 1,
+            "numeric_id": 207,
+            "text": "When you play an Angel, buff another random unit you control +1/+1",
+        },
+        {
+            "artifact_key": "SolarArtillery",
+            "display_name": "Solar Artillery",
+            "level": 3,
+            "domain": "Heaven",
+            "unlock_event": "eventRoundEnd",
+            "unlock_amount": 10,
+            "unlock_scope": "Game",
+            "prerequisites": [1, 2],
+            "unlock_text": "After Round 10",
+            "ability_value": 1,
+            "numeric_id": 206,
+            "text": "After Combat: deal 1 damage to the opponent for each unit you control on the battlefield",
+        },
+    ]
+    artifact_catalog_v2 = [dict(a) for a in artifact_catalog_v1]
+    for a in artifact_catalog_v2:
+        if a["artifact_key"] == "HammerOfTheForge":
+            a["unlock_amount"] = 4
+            a["unlock_text"] = "Forge 4 times"
+        elif a["artifact_key"] == "SolarArtillery":
+            a["unlock_amount"] = 8
+            a["unlock_text"] = "After Round 8"
+
     tl.log_card_catalog(
         catalog_v1,
+        artifacts=artifact_catalog_v1,
         project=project,
         manifest_hash="c4f8a91e",
         patch_label="v0.9 Pre-Nerf",
@@ -695,10 +794,11 @@ def _simulate_meta_games(
     )
     tl.log_card_catalog(
         catalog_v2,
+        artifacts=artifact_catalog_v2,
         project=project,
         manifest_hash="d7a2b50f",
         patch_label="v1.0 Balance Patch",
-        notes="Firebolt nerf & Light Cleric buff",
+        notes="Firebolt nerf, Light Cleric buff, Hammer/Solar unlock tuning",
         server_url=server_url,
     )
 
@@ -744,7 +844,7 @@ def _simulate_meta_games(
         day_offset: int,
     ) -> dict:
         played_at = now_ms - day_offset * day_ms + rng.randint(0, 3600_000)
-        rounds = rng.randint(5, 9)
+        rounds = rng.randint(5, 12)
         player_payloads = []
         strengths = []
         drawn_sets = []
@@ -812,6 +912,152 @@ def _simulate_meta_games(
                 if ckey not in played_set:
                     strength += card_power(ckey, mhash) * 0.35
 
+            # Simulate 3-artifact loadout (L1 auto-unlocked + L2 & L3 prerequisite chain)
+            artifacts_payload = []
+            if dname == "Starter_Dwarven":
+                l1_key = rng.choices(["HeavyHammer", "PictureBook", "InsuranceCard"], weights=[0.58, 0.27, 0.15])[0]
+                l1_trigs = (2 if rounds >= 5 else 1) if l1_key == "HeavyHammer" else (1 if l1_key == "PictureBook" else (1 if "Rune Forge" in played_set else 0))
+                if l1_key == "HeavyHammer":
+                    strength += 0.14
+                elif l1_key == "PictureBook":
+                    strength += 0.18
+                elif l1_key == "InsuranceCard":
+                    strength += 0.04 + (0.16 if "Rune Forge" in played_set else 0.0)
+
+                l1_events = [
+                    {
+                        "round": 1 if ti == 0 else 5,
+                        "turn": 1 if ti == 0 else 5,
+                        "ability": l1_key,
+                        "win_prob_before": round(cur_prob, 4),
+                        "win_prob_after": round(min(0.97, cur_prob + 0.025), 4),
+                    }
+                    for ti in range(l1_trigs)
+                ]
+                artifacts_payload.append(
+                    {
+                        "artifact_key": l1_key,
+                        "slot": 0,
+                        "level": 1,
+                        "unlocked": True,
+                        "unlock_round": 0,
+                        "trigger_count": l1_trigs,
+                        "trigger_events": l1_events,
+                    }
+                )
+
+                # L2: BlacksmithsLedger (Forge 2x in a turn) — enabled by Rune Forge & HeavyHammer
+                l2_prob = 0.56 + (0.20 if "Rune Forge" in drawn_cards else 0.0) + (0.10 if l1_key == "HeavyHammer" else 0.0)
+                l2_unlocked = rounds >= 4 and rng.random() < min(0.92, l2_prob)
+                l2_round = rng.randint(3, min(rounds, 7)) if l2_unlocked else None
+                l2_trigs = rng.randint(1, 3) if l2_unlocked else 0
+                if l2_unlocked:
+                    strength += 0.28
+                artifacts_payload.append(
+                    {
+                        "artifact_key": "BlacksmithsLedger",
+                        "slot": 1,
+                        "level": 2,
+                        "unlocked": l2_unlocked,
+                        "unlock_round": l2_round,
+                        "final_progress": 2 if l2_unlocked else rng.choice([0, 1, 1]),
+                        "unlock_target": 2,
+                        "trigger_count": l2_trigs,
+                        "unlock_win_prob_before": round(cur_prob, 4) if l2_unlocked else None,
+                        "unlock_win_prob_after": round(min(0.97, cur_prob + 0.045), 4) if l2_unlocked else None,
+                    }
+                )
+
+                # L3: HammerOfTheForge (Forge 5x in v1, 4x in v2; requires L2)
+                l3_target = 5 if mhash == "c4f8a91e" else 4
+                l3_prob = (0.48 if mhash == "c4f8a91e" else 0.68) + (0.18 if "Rune Forge" in drawn_cards else 0.0)
+                l3_unlocked = l2_unlocked and rounds >= 6 and rng.random() < min(0.90, l3_prob)
+                l3_round = rng.randint(max(l2_round or 5, 5), rounds) if l3_unlocked else None
+                l3_trigs = rng.randint(1, 4) if l3_unlocked else 0
+                if l3_unlocked:
+                    strength += 0.44
+                artifacts_payload.append(
+                    {
+                        "artifact_key": "HammerOfTheForge",
+                        "slot": 2,
+                        "level": 3,
+                        "unlocked": l3_unlocked,
+                        "unlock_round": l3_round,
+                        "final_progress": l3_target if l3_unlocked else rng.randint(1, l3_target - 1),
+                        "unlock_target": l3_target,
+                        "trigger_count": l3_trigs,
+                        "unlock_win_prob_before": round(cur_prob, 4) if l3_unlocked else None,
+                        "unlock_win_prob_after": round(min(0.97, cur_prob + 0.075), 4) if l3_unlocked else None,
+                    }
+                )
+            else:
+                l1_key = rng.choices(["PictureBook", "InsuranceCard"], weights=[0.62, 0.38])[0]
+                l1_trigs = 1 if l1_key == "PictureBook" else (2 if "Light Cleric" in played_set else 1)
+                strength += 0.16 if l1_key == "PictureBook" else 0.08
+                artifacts_payload.append(
+                    {
+                        "artifact_key": l1_key,
+                        "slot": 0,
+                        "level": 1,
+                        "unlocked": True,
+                        "unlock_round": 0,
+                        "trigger_count": l1_trigs,
+                        "trigger_events": [
+                            {
+                                "round": 1,
+                                "turn": 1,
+                                "ability": l1_key,
+                                "win_prob_before": round(cur_prob, 4),
+                                "win_prob_after": round(min(0.97, cur_prob + 0.03), 4),
+                            }
+                        ],
+                    }
+                )
+
+                # L2: BookOfLife (4 units die) — enabled by Sky Valkyrie / Light Cleric
+                l2_prob = 0.62 + (0.16 if "Sky Valkyrie" in drawn_cards else 0.0)
+                l2_unlocked = rounds >= 5 and rng.random() < min(0.92, l2_prob)
+                l2_round = rng.randint(4, min(rounds, 8)) if l2_unlocked else None
+                l2_trigs = rng.randint(1, 3) if l2_unlocked else 0
+                if l2_unlocked:
+                    strength += 0.30
+                artifacts_payload.append(
+                    {
+                        "artifact_key": "BookOfLife",
+                        "slot": 1,
+                        "level": 2,
+                        "unlocked": l2_unlocked,
+                        "unlock_round": l2_round,
+                        "final_progress": 4 if l2_unlocked else rng.randint(1, 3),
+                        "unlock_target": 4,
+                        "trigger_count": l2_trigs,
+                        "unlock_win_prob_before": round(cur_prob, 4) if l2_unlocked else None,
+                        "unlock_win_prob_after": round(min(0.97, cur_prob + 0.04), 4) if l2_unlocked else None,
+                    }
+                )
+
+                # L3: SolarArtillery (After Round 10 in v1, After Round 8 in v2; requires L2)
+                l3_target = 10 if mhash == "c4f8a91e" else 8
+                l3_unlocked = l2_unlocked and rounds > l3_target
+                l3_round = l3_target if l3_unlocked else None
+                l3_trigs = max(1, rounds - l3_target) if l3_unlocked else 0
+                if l3_unlocked:
+                    strength += 0.52
+                artifacts_payload.append(
+                    {
+                        "artifact_key": "SolarArtillery",
+                        "slot": 2,
+                        "level": 3,
+                        "unlocked": l3_unlocked,
+                        "unlock_round": l3_round,
+                        "final_progress": l3_target if l3_unlocked else min(rounds, l3_target - 1),
+                        "unlock_target": l3_target,
+                        "trigger_count": l3_trigs,
+                        "unlock_win_prob_before": round(cur_prob, 4) if l3_unlocked else None,
+                        "unlock_win_prob_after": round(min(0.97, cur_prob + 0.08), 4) if l3_unlocked else None,
+                    }
+                )
+
             strengths.append(strength)
             player_payloads.append(
                 {
@@ -827,6 +1073,7 @@ def _simulate_meta_games(
                     "drawn": {c: 1 for c in drawn_cards},
                     "draw_wpas": draw_wpas,
                     "plays": plays,
+                    "artifacts": artifacts_payload,
                 }
             )
 

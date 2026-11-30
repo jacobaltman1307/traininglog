@@ -622,6 +622,62 @@ class Database:
                         win_prob_after REAL
                     );
 
+                    CREATE TABLE IF NOT EXISTS meta_artifacts (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                        artifact_key TEXT NOT NULL,
+                        UNIQUE(project_id, artifact_key)
+                    );
+
+                    CREATE TABLE IF NOT EXISTS meta_artifact_catalog (
+                        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                        manifest_hash TEXT NOT NULL,
+                        artifact_id INTEGER NOT NULL REFERENCES meta_artifacts(id) ON DELETE CASCADE,
+                        display_name TEXT NOT NULL,
+                        level INTEGER,
+                        domain TEXT,
+                        unlock_event TEXT,
+                        unlock_amount INTEGER,
+                        unlock_scope TEXT,
+                        prerequisites_json TEXT NOT NULL DEFAULT '[]',
+                        unlock_text TEXT NOT NULL DEFAULT '',
+                        ability_value INTEGER,
+                        ability_value_aux INTEGER,
+                        text TEXT NOT NULL DEFAULT '',
+                        numeric_id INTEGER,
+                        extra_json TEXT NOT NULL DEFAULT '{}',
+                        PRIMARY KEY (project_id, manifest_hash, artifact_id)
+                    );
+
+                    CREATE TABLE IF NOT EXISTS meta_game_artifacts (
+                        game_player_id INTEGER NOT NULL REFERENCES meta_game_players(id) ON DELETE CASCADE,
+                        artifact_id INTEGER NOT NULL REFERENCES meta_artifacts(id),
+                        slot INTEGER NOT NULL DEFAULT 0,
+                        level INTEGER NOT NULL DEFAULT 1,
+                        unlocked INTEGER NOT NULL DEFAULT 0,
+                        unlock_round INTEGER,
+                        unlock_turn INTEGER,
+                        final_progress INTEGER NOT NULL DEFAULT 0,
+                        unlock_target INTEGER NOT NULL DEFAULT 0,
+                        trigger_count INTEGER NOT NULL DEFAULT 0,
+                        unlock_win_prob_before REAL,
+                        unlock_win_prob_after REAL,
+                        critic_trigger_wpa_sum REAL,
+                        critic_trigger_wpa_count INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (game_player_id, artifact_id)
+                    );
+
+                    CREATE TABLE IF NOT EXISTS meta_artifact_triggers (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        game_player_id INTEGER NOT NULL REFERENCES meta_game_players(id) ON DELETE CASCADE,
+                        artifact_id INTEGER NOT NULL REFERENCES meta_artifacts(id),
+                        round INTEGER NOT NULL DEFAULT 0,
+                        turn INTEGER NOT NULL DEFAULT 0,
+                        ability_name TEXT,
+                        win_prob_before REAL,
+                        win_prob_after REAL
+                    );
+
                     CREATE TABLE IF NOT EXISTS meta_watermarks (
                         project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
                         version INTEGER NOT NULL DEFAULT 0,
@@ -650,6 +706,14 @@ class Database:
                         ON meta_card_plays(card_id, lane, turn);
                     CREATE INDEX IF NOT EXISTS idx_meta_cp_gp
                         ON meta_card_plays(game_player_id);
+                    CREATE INDEX IF NOT EXISTS idx_meta_ga_art
+                        ON meta_game_artifacts(artifact_id, game_player_id);
+                    CREATE INDEX IF NOT EXISTS idx_meta_ga_gp
+                        ON meta_game_artifacts(game_player_id);
+                    CREATE INDEX IF NOT EXISTS idx_meta_at_art
+                        ON meta_artifact_triggers(artifact_id, round);
+                    CREATE INDEX IF NOT EXISTS idx_meta_at_gp
+                        ON meta_artifact_triggers(game_player_id);
                     """
                 )
 
@@ -3784,6 +3848,168 @@ class Database:
             mapping = {str(r["card_key"]): int(r["id"]) for r in rows}
         return mapping
 
+    def _ensure_meta_artifacts_locked(
+        self, project_id: str, artifact_keys: set[str] | list[str]
+    ) -> dict[str, int]:
+        clean = sorted({str(k).strip() for k in artifact_keys if str(k).strip()})
+        if not clean:
+            return {}
+        rows = self._conn.execute(
+            "SELECT id, artifact_key FROM meta_artifacts WHERE project_id = ?",
+            (project_id,),
+        ).fetchall()
+        mapping = {str(r["artifact_key"]): int(r["id"]) for r in rows}
+        missing = [k for k in clean if k not in mapping]
+        if missing:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO meta_artifacts (project_id, artifact_key) VALUES (?, ?)",
+                [(project_id, k) for k in missing],
+            )
+            rows = self._conn.execute(
+                "SELECT id, artifact_key FROM meta_artifacts WHERE project_id = ?",
+                (project_id,),
+            ).fetchall()
+            mapping = {str(r["artifact_key"]): int(r["id"]) for r in rows}
+        return mapping
+
+    def _upsert_artifact_catalog_locked(
+        self,
+        project_id: str,
+        mhash: str,
+        artifacts: list[dict[str, Any]],
+    ) -> int:
+        if not artifacts:
+            return 0
+        keys = [
+            str(
+                a.get("artifact_key")
+                or a.get("artifact_id")
+                or a.get("ArtifactID")
+                or a.get("id")
+                or a.get("name")
+                or ""
+            ).strip()
+            for a in artifacts
+            if isinstance(a, dict)
+        ]
+        art_map = self._ensure_meta_artifacts_locked(project_id, keys)
+        upserted = 0
+        for item in artifacts:
+            if not isinstance(item, dict):
+                continue
+            akey = str(
+                item.get("artifact_key")
+                or item.get("artifact_id")
+                or item.get("ArtifactID")
+                or item.get("id")
+                or item.get("name")
+                or ""
+            ).strip()
+            if not akey or akey not in art_map:
+                continue
+            aid = art_map[akey]
+            display_name = str(
+                item.get("display_name") or item.get("title") or item.get("name") or akey
+            )
+            level_raw = item.get("level", item.get("Level"))
+            domain_raw = item.get("domain")
+            uc = item.get("unlock_condition") or item.get("unlockCondition") or {}
+            if not isinstance(uc, dict):
+                uc = {}
+            unlock_event = item.get("unlock_event") or uc.get("event") or uc.get("Event")
+            unlock_amount = item.get("unlock_amount", uc.get("amount", uc.get("Amount")))
+            unlock_scope = item.get("unlock_scope") or uc.get("scope") or uc.get("Scope")
+            prereqs_raw = item.get("prerequisites", uc.get("prerequisites", uc.get("Prerequisites")))
+            prereqs = (
+                [int(x) for x in prereqs_raw if x is not None]
+                if isinstance(prereqs_raw, (list, tuple))
+                else []
+            )
+            unlock_text = str(item.get("unlock_text") or item.get("unlockText") or "")
+            ability_val = item.get("ability_value", item.get("abilityValue"))
+            ability_val_aux = item.get("ability_value_aux", item.get("abilityValueAux"))
+            numeric_id = item.get("numeric_id", item.get("numericID"))
+            extra = sanitize_json_value(item.get("extra") or {})
+            self._conn.execute(
+                """
+                INSERT INTO meta_artifact_catalog (
+                    project_id, manifest_hash, artifact_id, display_name,
+                    level, domain, unlock_event, unlock_amount, unlock_scope,
+                    prerequisites_json, unlock_text, ability_value, ability_value_aux,
+                    text, numeric_id, extra_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, manifest_hash, artifact_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    level = excluded.level,
+                    domain = excluded.domain,
+                    unlock_event = excluded.unlock_event,
+                    unlock_amount = excluded.unlock_amount,
+                    unlock_scope = excluded.unlock_scope,
+                    prerequisites_json = excluded.prerequisites_json,
+                    unlock_text = excluded.unlock_text,
+                    ability_value = excluded.ability_value,
+                    ability_value_aux = excluded.ability_value_aux,
+                    text = excluded.text,
+                    numeric_id = excluded.numeric_id,
+                    extra_json = excluded.extra_json
+                """,
+                (
+                    project_id,
+                    mhash,
+                    aid,
+                    display_name,
+                    int(level_raw) if level_raw is not None else None,
+                    str(domain_raw) if domain_raw else None,
+                    str(unlock_event) if unlock_event else None,
+                    int(unlock_amount) if unlock_amount is not None else None,
+                    str(unlock_scope) if unlock_scope else None,
+                    _json_dumps(prereqs),
+                    unlock_text,
+                    int(ability_val) if ability_val is not None else None,
+                    int(ability_val_aux) if ability_val_aux is not None else None,
+                    str(item.get("text") or ""),
+                    int(numeric_id) if numeric_id is not None else None,
+                    _json_dumps(extra),
+                ),
+            )
+            upserted += 1
+        return upserted
+
+    def upsert_artifact_catalog(
+        self,
+        *,
+        project: str,
+        manifest_hash: str,
+        artifacts: list[dict[str, Any]],
+        patch_label: str = "",
+        notes: str = "",
+        num_lanes: int = 4,
+    ) -> dict[str, Any]:
+        proj = self.ensure_project(project or "default")
+        project_id = proj["id"]
+        mhash = str(manifest_hash or "")
+        ts = now_ms()
+        with self._lock:
+            with self._conn:
+                self._upsert_manifest_locked(
+                    project_id,
+                    mhash,
+                    patch_label=patch_label,
+                    notes=notes,
+                    num_lanes=num_lanes,
+                    ts=ts,
+                )
+                upserted = self._upsert_artifact_catalog_locked(project_id, mhash, artifacts)
+                watermark = self._bump_meta_watermark_locked(project_id)
+        return {
+            "project": proj["name"],
+            "project_id": project_id,
+            "manifest_hash": mhash,
+            "patch_label": patch_label,
+            "upserted": upserted,
+            "watermark": watermark,
+        }
+
     def _upsert_manifest_locked(
         self,
         project_id: str,
@@ -3827,6 +4053,7 @@ class Database:
         project: str,
         manifest_hash: str,
         cards: list[dict[str, Any]],
+        artifacts: list[dict[str, Any]] | None = None,
         patch_label: str = "",
         notes: str = "",
         num_lanes: int = 4,
@@ -3903,6 +4130,11 @@ class Database:
                         ),
                     )
                     upserted += 1
+                artifacts_upserted = (
+                    self._upsert_artifact_catalog_locked(project_id, mhash, artifacts)
+                    if artifacts
+                    else 0
+                )
                 watermark = self._bump_meta_watermark_locked(project_id)
         return {
             "project": proj["name"],
@@ -3910,6 +4142,7 @@ class Database:
             "manifest_hash": mhash,
             "patch_label": patch_label,
             "upserted": upserted,
+            "artifacts_upserted": artifacts_upserted,
             "watermark": watermark,
         }
 
@@ -3960,8 +4193,9 @@ class Database:
         project_id = proj["id"]
         ts_now = now_ms()
 
-        # Collect all referenced card keys across the entire batch upfront.
+        # Collect all referenced card and artifact keys across the entire batch upfront.
         all_card_keys: set[str] = set()
+        all_artifact_keys: set[str] = set()
         match_ids: set[str] = set()
         run_ids: set[str] = set()
         replay_ids: set[str] = set()
@@ -3999,14 +4233,35 @@ class Database:
                         ck = play.get("card") or play.get("card_key") or play.get("card_name")
                         if ck:
                             all_card_keys.add(str(ck).strip())
+                raw_arts = p.get("artifacts")
+                if isinstance(raw_arts, dict):
+                    all_artifact_keys.update(str(k).strip() for k in raw_arts.keys() if str(k).strip())
+                elif isinstance(raw_arts, (list, tuple)):
+                    for a_item in raw_arts:
+                        if isinstance(a_item, str):
+                            if a_item.strip():
+                                all_artifact_keys.add(a_item.strip())
+                        elif isinstance(a_item, dict):
+                            ak = (
+                                a_item.get("artifact_key")
+                                or a_item.get("artifact")
+                                or a_item.get("artifact_id")
+                                or a_item.get("ArtifactID")
+                                or a_item.get("id")
+                                or a_item.get("name")
+                            )
+                            if ak:
+                                all_artifact_keys.add(str(ak).strip())
 
         inserted = 0
         duplicates = 0
         total_plays = 0
+        total_artifact_triggers = 0
 
         with self._lock:
             with self._conn:
                 card_map = self._ensure_meta_cards_locked(project_id, all_card_keys)
+                art_map = self._ensure_meta_artifacts_locked(project_id, all_artifact_keys)
 
                 def _fetch_existing_ids(table: str, ids: set[str]) -> set[str]:
                     if not ids:
@@ -4038,6 +4293,8 @@ class Database:
                 seen_manifests: dict[str, int] = {}
                 gp_card_rows: list[tuple[Any, ...]] = []
                 play_rows: list[tuple[Any, ...]] = []
+                gp_artifact_rows: list[tuple[Any, ...]] = []
+                art_trigger_rows: list[tuple[Any, ...]] = []
 
                 for g in games:
                     if not isinstance(g, dict):
@@ -4270,6 +4527,180 @@ class Database:
                                 )
                             )
 
+                        # Parse optional per-player artifact loadout & unlock/trigger telemetry
+                        raw_arts = p.get("artifacts")
+                        art_entries: list[tuple[int, str, dict[str, Any]]] = []
+                        if isinstance(raw_arts, dict):
+                            for a_idx, (ak_raw, aval) in enumerate(raw_arts.items()):
+                                akey = str(ak_raw).strip()
+                                if akey:
+                                    art_entries.append(
+                                        (a_idx, akey, aval if isinstance(aval, dict) else {})
+                                    )
+                        elif isinstance(raw_arts, (list, tuple)):
+                            for a_idx, a_item in enumerate(raw_arts):
+                                if isinstance(a_item, str):
+                                    akey = a_item.strip()
+                                    if akey:
+                                        art_entries.append((a_idx, akey, {}))
+                                elif isinstance(a_item, dict):
+                                    akey = str(
+                                        a_item.get("artifact_key")
+                                        or a_item.get("artifact")
+                                        or a_item.get("artifact_id")
+                                        or a_item.get("ArtifactID")
+                                        or a_item.get("id")
+                                        or a_item.get("name")
+                                        or ""
+                                    ).strip()
+                                    if akey:
+                                        art_entries.append((a_idx, akey, a_item))
+
+                        seen_player_art_ids: set[int] = set()
+                        for a_idx, akey, a_obj in art_entries:
+                            aid = art_map.get(akey)
+                            if aid is None or aid in seen_player_art_ids:
+                                continue
+                            seen_player_art_ids.add(aid)
+
+                            slot_raw = a_obj.get("slot", a_obj.get("location"))
+                            slot = int(slot_raw) if slot_raw is not None else a_idx
+                            level_raw = a_obj.get("level", a_obj.get("Level"))
+                            level = int(level_raw) if level_raw is not None else min(3, max(1, slot + 1))
+
+                            unlocked_raw = a_obj.get(
+                                "unlocked",
+                                a_obj.get("is_unlocked", a_obj.get("IsUnlocked")),
+                            )
+                            if unlocked_raw is None:
+                                unlocked = 1 if level == 1 else 0
+                            else:
+                                unlocked = 1 if bool(unlocked_raw) else 0
+
+                            u_round_raw = a_obj.get("unlock_round")
+                            u_turn_raw = a_obj.get("unlock_turn")
+                            unlock_round = int(u_round_raw) if u_round_raw is not None else None
+                            unlock_turn = int(u_turn_raw) if u_turn_raw is not None else None
+                            if unlock_round is None and unlock_turn is not None:
+                                unlock_round = unlock_turn
+                            if unlocked and level == 1 and unlock_round is None:
+                                unlock_round = 0
+
+                            prog_raw = a_obj.get("final_progress", a_obj.get("progress"))
+                            final_progress = max(0, int(prog_raw)) if prog_raw is not None else 0
+                            tgt_raw = a_obj.get(
+                                "unlock_target",
+                                a_obj.get("target", a_obj.get("unlock_amount")),
+                            )
+                            unlock_target = max(0, int(tgt_raw)) if tgt_raw is not None else 0
+
+                            if (
+                                a_obj.get("unlock_win_prob_before") is not None
+                                or a_obj.get("unlock_win_prob_after") is not None
+                            ):
+                                u_wp_b = self._normalize_win_prob(
+                                    a_obj.get("unlock_win_prob_before"),
+                                    value_scale=eff_scale,
+                                    is_raw_value=False,
+                                )
+                                u_wp_a = self._normalize_win_prob(
+                                    a_obj.get("unlock_win_prob_after"),
+                                    value_scale=eff_scale,
+                                    is_raw_value=False,
+                                )
+                            else:
+                                u_wp_b = self._normalize_win_prob(
+                                    a_obj.get("unlock_value_before"),
+                                    value_scale=eff_scale,
+                                    is_raw_value=True,
+                                )
+                                u_wp_a = self._normalize_win_prob(
+                                    a_obj.get("unlock_value_after"),
+                                    value_scale=eff_scale,
+                                    is_raw_value=True,
+                                )
+
+                            raw_trigs = a_obj.get("trigger_events")
+                            if raw_trigs is None and isinstance(a_obj.get("triggers"), list):
+                                raw_trigs = a_obj.get("triggers")
+
+                            trig_wpa_sum = 0.0
+                            trig_wpa_cnt = 0
+                            parsed_trigs = 0
+                            if isinstance(raw_trigs, list):
+                                for tev in raw_trigs:
+                                    if not isinstance(tev, dict):
+                                        continue
+                                    t_round = int(tev.get("round", tev.get("turn", 0)) or 0)
+                                    t_turn = int(tev.get("turn", t_round) or 0)
+                                    aname = str(tev["ability"]) if tev.get("ability") else (
+                                        str(tev["ability_name"]) if tev.get("ability_name") else None
+                                    )
+                                    if (
+                                        tev.get("win_prob_before") is not None
+                                        or tev.get("win_prob_after") is not None
+                                    ):
+                                        tw_b = self._normalize_win_prob(
+                                            tev.get("win_prob_before"),
+                                            value_scale=eff_scale,
+                                            is_raw_value=False,
+                                        )
+                                        tw_a = self._normalize_win_prob(
+                                            tev.get("win_prob_after"),
+                                            value_scale=eff_scale,
+                                            is_raw_value=False,
+                                        )
+                                    else:
+                                        tw_b = self._normalize_win_prob(
+                                            tev.get("value_before"),
+                                            value_scale=eff_scale,
+                                            is_raw_value=True,
+                                        )
+                                        tw_a = self._normalize_win_prob(
+                                            tev.get("value_after"),
+                                            value_scale=eff_scale,
+                                            is_raw_value=True,
+                                        )
+                                    art_trigger_rows.append(
+                                        (gp_id, aid, t_round, t_turn, aname, tw_b, tw_a)
+                                    )
+                                    parsed_trigs += 1
+                                    total_artifact_triggers += 1
+                                    if tw_b is not None and tw_a is not None:
+                                        trig_wpa_sum += tw_a - tw_b
+                                        trig_wpa_cnt += 1
+
+                            tc_raw = a_obj.get("trigger_count")
+                            if tc_raw is None and isinstance(a_obj.get("triggers"), (int, float)):
+                                tc_raw = a_obj.get("triggers")
+                            trigger_count = max(parsed_trigs, int(tc_raw or 0))
+
+                            if trig_wpa_cnt == 0:
+                                exp_sum = self._clean_opt_float(a_obj.get("critic_trigger_wpa_sum"))
+                                exp_cnt = int(a_obj.get("critic_trigger_wpa_count") or 0)
+                                if exp_sum is not None and exp_cnt > 0:
+                                    trig_wpa_sum = exp_sum
+                                    trig_wpa_cnt = exp_cnt
+
+                            gp_artifact_rows.append(
+                                (
+                                    gp_id,
+                                    aid,
+                                    slot,
+                                    level,
+                                    unlocked,
+                                    unlock_round,
+                                    unlock_turn,
+                                    final_progress,
+                                    unlock_target,
+                                    trigger_count,
+                                    u_wp_b,
+                                    u_wp_a,
+                                    trig_wpa_sum if trig_wpa_cnt > 0 else None,
+                                    trig_wpa_cnt,
+                                )
+                            )
+
                 if gp_card_rows:
                     self._conn.executemany(
                         """
@@ -4292,6 +4723,28 @@ class Database:
                         """,
                         play_rows,
                     )
+                if gp_artifact_rows:
+                    self._conn.executemany(
+                        """
+                        INSERT INTO meta_game_artifacts (
+                            game_player_id, artifact_id, slot, level, unlocked,
+                            unlock_round, unlock_turn, final_progress, unlock_target,
+                            trigger_count, unlock_win_prob_before, unlock_win_prob_after,
+                            critic_trigger_wpa_sum, critic_trigger_wpa_count
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        gp_artifact_rows,
+                    )
+                if art_trigger_rows:
+                    self._conn.executemany(
+                        """
+                        INSERT INTO meta_artifact_triggers (
+                            game_player_id, artifact_id, round, turn, ability_name,
+                            win_prob_before, win_prob_after
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        art_trigger_rows,
+                    )
                 for mhash, lanes in seen_manifests.items():
                     self._upsert_manifest_locked(
                         project_id, mhash, num_lanes=lanes, ts=ts_now
@@ -4311,6 +4764,7 @@ class Database:
             "inserted": inserted,
             "duplicates": duplicates,
             "total_plays": total_plays,
+            "total_artifact_triggers": total_artifact_triggers,
             "watermark": watermark,
         }
 
@@ -4338,7 +4792,12 @@ class Database:
                 proj_ids = [str(r["project_id"]) for r in rows]
 
             if not proj_ids:
-                return {"deleted_plays": 0, "cutoff_ms": cutoff_ms, "projects": []}
+                return {
+                    "deleted_plays": 0,
+                    "deleted_artifact_triggers": 0,
+                    "cutoff_ms": cutoff_ms,
+                    "projects": [],
+                }
 
             placeholders = ",".join("?" for _ in proj_ids)
             with self._conn:
@@ -4356,11 +4815,26 @@ class Database:
                     (*proj_ids, cutoff_ms),
                 )
                 deleted = int(cur.rowcount or 0)
-                if deleted > 0:
+                cur_at = self._conn.execute(
+                    f"""
+                    DELETE FROM meta_artifact_triggers
+                    WHERE game_player_id IN (
+                        SELECT gp.id
+                        FROM meta_game_players gp
+                        JOIN meta_games g ON g.id = gp.game_id
+                        WHERE g.project_id IN ({placeholders})
+                          AND g.played_at < ?
+                    )
+                    """,
+                    (*proj_ids, cutoff_ms),
+                )
+                deleted_at = int(cur_at.rowcount or 0)
+                if deleted > 0 or deleted_at > 0:
                     for pid in proj_ids:
                         self._bump_meta_watermark_locked(pid)
         return {
             "deleted_plays": deleted,
+            "deleted_artifact_triggers": deleted_at,
             "cutoff_ms": cutoff_ms,
             "projects": proj_ids,
         }

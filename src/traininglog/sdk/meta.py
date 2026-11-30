@@ -26,6 +26,7 @@ def _sanitize_json(val: Any) -> Any:
 def log_card_catalog(
     cards: list[dict[str, Any]] | dict[str, dict[str, Any]],
     *,
+    artifacts: list[dict[str, Any]] | dict[str, dict[str, Any]] | None = None,
     project: str = "default",
     manifest_hash: str = "",
     patch_label: str = "",
@@ -35,7 +36,7 @@ def log_card_catalog(
     api_token: str | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Upsert optional card catalog definitions versioned by (project, manifest_hash)."""
+    """Upsert optional card (and optional artifact) catalog definitions versioned by (project, manifest_hash)."""
     url, headers = _resolve_url_and_token(server_url, api_token)
 
     normalized: list[dict[str, Any]] = []
@@ -48,6 +49,16 @@ def log_card_catalog(
         for item in cards:
             normalized.append(dict(item))
 
+    norm_arts: list[dict[str, Any]] = []
+    if isinstance(artifacts, dict):
+        for art_key, info in artifacts.items():
+            entry = dict(info) if isinstance(info, dict) else {"display_name": str(info)}
+            entry.setdefault("artifact_key", str(art_key))
+            norm_arts.append(entry)
+    elif isinstance(artifacts, list):
+        for item in artifacts:
+            norm_arts.append(dict(item))
+
     payload = _sanitize_json(
         {
             "project": project,
@@ -56,12 +67,59 @@ def log_card_catalog(
             "notes": notes,
             "num_lanes": int(num_lanes),
             "cards": normalized,
+            "artifacts": norm_arts,
         }
     )
     body = json.dumps(payload, allow_nan=False)
     with httpx.Client(base_url=url, headers=headers, transport=transport, timeout=30.0) as client:
         resp = client.post(
             "/api/meta/catalog",
+            content=body,
+            headers={"Content-Type": "application/json"},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
+def log_artifact_catalog(
+    artifacts: list[dict[str, Any]] | dict[str, dict[str, Any]],
+    *,
+    project: str = "default",
+    manifest_hash: str = "",
+    patch_label: str = "",
+    notes: str = "",
+    num_lanes: int = 4,
+    server_url: str | None = None,
+    api_token: str | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, Any]:
+    """Upsert versioned artifact catalog definitions (level, domain, unlock conditions, ability text)."""
+    url, headers = _resolve_url_and_token(server_url, api_token)
+
+    normalized: list[dict[str, Any]] = []
+    if isinstance(artifacts, dict):
+        for art_key, info in artifacts.items():
+            entry = dict(info) if isinstance(info, dict) else {"display_name": str(info)}
+            entry.setdefault("artifact_key", str(art_key))
+            normalized.append(entry)
+    else:
+        for item in artifacts:
+            normalized.append(dict(item))
+
+    payload = _sanitize_json(
+        {
+            "project": project,
+            "manifest_hash": manifest_hash,
+            "patch_label": patch_label,
+            "notes": notes,
+            "num_lanes": int(num_lanes),
+            "artifacts": normalized,
+        }
+    )
+    body = json.dumps(payload, allow_nan=False)
+    with httpx.Client(base_url=url, headers=headers, transport=transport, timeout=30.0) as client:
+        resp = client.post(
+            "/api/meta/artifacts/catalog",
             content=body,
             headers={"Content-Type": "application/json"},
         )

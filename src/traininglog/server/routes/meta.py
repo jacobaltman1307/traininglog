@@ -26,6 +26,16 @@ class CardCatalogUpsertRequest(BaseModel):
     notes: str = ""
     num_lanes: int = 4
     cards: list[dict[str, Any]] | dict[str, dict[str, Any]] = Field(default_factory=list)
+    artifacts: list[dict[str, Any]] | dict[str, dict[str, Any]] = Field(default_factory=list)
+
+
+class ArtifactCatalogUpsertRequest(BaseModel):
+    project: str = "default"
+    manifest_hash: str = ""
+    patch_label: str = ""
+    notes: str = ""
+    num_lanes: int = 4
+    artifacts: list[dict[str, Any]] | dict[str, dict[str, Any]] = Field(default_factory=list)
 
 
 def _strict_json_response(payload: Any) -> Response:
@@ -55,6 +65,8 @@ def _build_filter(
     mana_cost_max: int | None = None,
     tag: str | None = None,
     critic_perspective: str | None = None,
+    artifact_level: int | None = None,
+    domain: str | None = None,
 ) -> MetaFilter:
     return MetaFilter(
         project=project or None,
@@ -77,7 +89,20 @@ def _build_filter(
         mana_cost_max=mana_cost_max,
         tag=tag or None,
         critic_perspective=critic_perspective or None,
+        artifact_level=artifact_level,
+        domain=domain or None,
     )
+
+
+def _normalize_artifacts_input(
+    raw: list[dict[str, Any]] | dict[str, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    if isinstance(raw, dict):
+        return [
+            {**(v if isinstance(v, dict) else {"display_name": str(v)}), "artifact_key": k}
+            for k, v in raw.items()
+        ]
+    return list(raw)
 
 
 @router.post("/catalog")
@@ -89,11 +114,28 @@ def upsert_catalog(req: CardCatalogUpsertRequest, request: Request) -> Response:
         ]
     else:
         cards = list(req.cards)
+    artifacts = _normalize_artifacts_input(req.artifacts)
 
     res = request.app.state.db.upsert_card_catalog(
         project=req.project,
         manifest_hash=req.manifest_hash,
         cards=cards,
+        artifacts=artifacts or None,
+        patch_label=req.patch_label,
+        notes=req.notes,
+        num_lanes=req.num_lanes,
+    )
+    request.app.state.event_bus.publish("meta_updated", res)
+    return _strict_json_response(res)
+
+
+@router.post("/artifacts/catalog")
+def upsert_artifact_catalog(req: ArtifactCatalogUpsertRequest, request: Request) -> Response:
+    artifacts = _normalize_artifacts_input(req.artifacts)
+    res = request.app.state.db.upsert_artifact_catalog(
+        project=req.project,
+        manifest_hash=req.manifest_hash,
+        artifacts=artifacts,
         patch_label=req.patch_label,
         notes=req.notes,
         num_lanes=req.num_lanes,
@@ -483,3 +525,342 @@ def export_meta_overview(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="meta_cards.csv"'},
     )
+
+
+# ------------------------------------------------------------------
+# Artifact & Loadout Meta Endpoints
+# ------------------------------------------------------------------
+
+
+@router.get("/artifacts/overview")
+def get_meta_artifacts_overview(
+    request: Request,
+    project: str | None = Query(None),
+    source: str | None = Query(None),
+    manifest_hash: str | None = Query(None),
+    mode: str = Query("1v1"),
+    exclude_bots: bool = Query(True),
+    min_rating: float | None = Query(None),
+    max_rating: float | None = Query(None),
+    tier: str | None = Query(None),
+    top_k_agents: int | None = Query(None, ge=1),
+    exclude_mirrors: bool = Query(False),
+    min_games: int = Query(10, ge=0),
+    min_pair_games: int | None = Query(None, ge=1),
+    since_ms: int | None = Query(None),
+    until_ms: int | None = Query(None),
+    artifact_level: int | None = Query(None, ge=1, le=3),
+    domain: str | None = Query(None),
+    critic_perspective: str | None = Query(None),
+) -> Response:
+    flt = _build_filter(
+        project=project,
+        source=source,
+        manifest_hash=manifest_hash,
+        mode=mode,
+        exclude_bots=exclude_bots,
+        min_rating=min_rating,
+        max_rating=max_rating,
+        tier=tier,
+        top_k_agents=top_k_agents,
+        exclude_mirrors=exclude_mirrors,
+        min_games=min_games,
+        min_pair_games=min_pair_games,
+        since_ms=since_ms,
+        until_ms=until_ms,
+        artifact_level=artifact_level,
+        domain=domain,
+        critic_perspective=critic_perspective,
+    )
+    return _strict_json_response(request.app.state.meta_engine.get_artifacts_overview(flt))
+
+
+@router.get("/artifacts/loadouts")
+def get_meta_artifact_loadouts(
+    request: Request,
+    project: str | None = Query(None),
+    source: str | None = Query(None),
+    manifest_hash: str | None = Query(None),
+    mode: str = Query("1v1"),
+    exclude_bots: bool = Query(True),
+    min_rating: float | None = Query(None),
+    max_rating: float | None = Query(None),
+    tier: str | None = Query(None),
+    top_k_agents: int | None = Query(None, ge=1),
+    exclude_mirrors: bool = Query(False),
+    min_games: int = Query(10, ge=0),
+    since_ms: int | None = Query(None),
+    until_ms: int | None = Query(None),
+    critic_perspective: str | None = Query(None),
+) -> Response:
+    flt = _build_filter(
+        project=project,
+        source=source,
+        manifest_hash=manifest_hash,
+        mode=mode,
+        exclude_bots=exclude_bots,
+        min_rating=min_rating,
+        max_rating=max_rating,
+        tier=tier,
+        top_k_agents=top_k_agents,
+        exclude_mirrors=exclude_mirrors,
+        min_games=min_games,
+        since_ms=since_ms,
+        until_ms=until_ms,
+        critic_perspective=critic_perspective,
+    )
+    return _strict_json_response(request.app.state.meta_engine.get_artifact_loadouts(flt))
+
+
+@router.get("/artifacts/synergies")
+def get_meta_artifact_synergies(
+    request: Request,
+    project: str | None = Query(None),
+    source: str | None = Query(None),
+    manifest_hash: str | None = Query(None),
+    mode: str = Query("1v1"),
+    exclude_bots: bool = Query(True),
+    min_rating: float | None = Query(None),
+    max_rating: float | None = Query(None),
+    tier: str | None = Query(None),
+    top_k_agents: int | None = Query(None, ge=1),
+    min_pair_games: int | None = Query(None, ge=1),
+    level: str = Query("card_artifact"),
+    limit: int = Query(40, ge=1, le=200),
+) -> Response:
+    flt = _build_filter(
+        project=project,
+        source=source,
+        manifest_hash=manifest_hash,
+        mode=mode,
+        exclude_bots=exclude_bots,
+        min_rating=min_rating,
+        max_rating=max_rating,
+        tier=tier,
+        top_k_agents=top_k_agents,
+        min_games=0,
+        min_pair_games=min_pair_games,
+    )
+    return _strict_json_response(
+        request.app.state.meta_engine.get_artifact_synergies(flt, level=level, limit=limit)
+    )
+
+
+@router.get("/artifacts/trends")
+def get_meta_artifact_trends(
+    request: Request,
+    project: str | None = Query(None),
+    source: str | None = Query(None),
+    manifest_hash: str | None = Query(None),
+    mode: str = Query("1v1"),
+    exclude_bots: bool = Query(True),
+    min_rating: float | None = Query(None),
+    max_rating: float | None = Query(None),
+    tier: str | None = Query(None),
+    top_k_agents: int | None = Query(None, ge=1),
+    artifacts: str | None = Query(None),
+    limit_artifacts: int = Query(8, ge=1, le=24),
+    bucket: str = Query("day"),
+) -> Response:
+    flt = _build_filter(
+        project=project,
+        source=source,
+        manifest_hash=manifest_hash,
+        mode=mode,
+        exclude_bots=exclude_bots,
+        min_rating=min_rating,
+        max_rating=max_rating,
+        tier=tier,
+        top_k_agents=top_k_agents,
+        min_games=0,
+    )
+    art_list = [a.strip() for a in (artifacts or "").split(",") if a.strip()] or None
+    return _strict_json_response(
+        request.app.state.meta_engine.get_artifact_trends(
+            flt, artifacts=art_list, limit_artifacts=limit_artifacts, bucket=bucket
+        )
+    )
+
+
+@router.get("/artifacts/patch-diff")
+def get_meta_artifact_patch_diff(
+    request: Request,
+    manifest_a: str = Query(...),
+    manifest_b: str = Query(...),
+    project: str | None = Query(None),
+    source: str | None = Query(None),
+    mode: str = Query("1v1"),
+    exclude_bots: bool = Query(True),
+    exclude_mirrors: bool = Query(False),
+) -> Response:
+    flt = _build_filter(
+        project=project,
+        source=source,
+        mode=mode,
+        exclude_bots=exclude_bots,
+        exclude_mirrors=exclude_mirrors,
+        min_games=0,
+    )
+    return _strict_json_response(
+        request.app.state.meta_engine.get_artifact_patch_diff(flt, manifest_a, manifest_b)
+    )
+
+
+@router.get("/artifacts/export")
+def export_meta_artifacts(
+    request: Request,
+    project: str | None = Query(None),
+    source: str | None = Query(None),
+    manifest_hash: str | None = Query(None),
+    mode: str = Query("1v1"),
+    exclude_bots: bool = Query(True),
+    exclude_mirrors: bool = Query(False),
+    min_games: int = Query(10, ge=0),
+    artifact_level: int | None = Query(None, ge=1, le=3),
+    domain: str | None = Query(None),
+    kind: str = Query("artifacts"),
+    format: str = Query("csv"),
+) -> Response:
+    flt = _build_filter(
+        project=project,
+        source=source,
+        manifest_hash=manifest_hash,
+        mode=mode,
+        exclude_bots=exclude_bots,
+        exclude_mirrors=exclude_mirrors,
+        min_games=min_games,
+        artifact_level=artifact_level,
+        domain=domain,
+    )
+    fmt = format.strip().lower()
+    if kind == "loadouts":
+        data = request.app.state.meta_engine.get_artifact_loadouts(flt)
+        if fmt == "json":
+            body = json.dumps(sanitize_json_value(data), allow_nan=False, indent=2)
+            return Response(
+                content=body,
+                media_type="application/json",
+                headers={"Content-Disposition": 'attachment; filename="meta_loadouts.json"'},
+            )
+        buf = io.StringIO()
+        fieldnames = [
+            "loadout_key",
+            "games",
+            "pick_rate",
+            "win_rate",
+            "avg_unlocked",
+            "l2_unlock_rate",
+            "l3_unlock_rate",
+            "l3_given_l2_rate",
+            "avg_l2_unlock_round",
+            "avg_l3_unlock_round",
+            "p1_wr",
+            "p2_wr",
+            "seat_delta",
+        ]
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer.writeheader()
+        for lo in data.get("loadouts") or []:
+            writer.writerow({k: lo.get(k) for k in fieldnames})
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="meta_loadouts.csv"'},
+        )
+
+    overview = request.app.state.meta_engine.get_artifacts_overview(flt)
+    artifacts = overview.get("artifacts") or []
+    if fmt == "json":
+        body = json.dumps(sanitize_json_value(overview), allow_nan=False, indent=2)
+        return Response(
+            content=body,
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="meta_artifacts.json"'},
+        )
+
+    buf = io.StringIO()
+    fieldnames = [
+        "artifact_key",
+        "display_name",
+        "level",
+        "domain",
+        "games_equipped",
+        "games_unlocked",
+        "games_locked",
+        "pick_rate",
+        "unlock_rate",
+        "equipped_wr",
+        "unlocked_wr",
+        "locked_wr",
+        "unlock_wpa",
+        "survival_unlock_wpa",
+        "critic_unlock_wpa",
+        "critic_trigger_wpa",
+        "isolated_impact",
+        "unlock_impact",
+        "meta_war",
+        "avg_unlock_round",
+        "median_unlock_round",
+        "avg_triggers",
+        "trigger_rate",
+        "trigger_lift",
+        "avg_progress_pct_when_locked",
+        "near_miss_rate",
+        "prereq_blocked_rate",
+        "unlock_rate_given_prereq",
+        "p1_wr",
+        "p2_wr",
+    ]
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    for a in artifacts:
+        writer.writerow({k: a.get(k) for k in fieldnames})
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="meta_artifacts.csv"'},
+    )
+
+
+@router.get("/artifacts/{artifact_key}")
+def get_meta_artifact_detail(
+    artifact_key: str,
+    request: Request,
+    project: str | None = Query(None),
+    source: str | None = Query(None),
+    manifest_hash: str | None = Query(None),
+    mode: str = Query("1v1"),
+    exclude_bots: bool = Query(True),
+    min_rating: float | None = Query(None),
+    max_rating: float | None = Query(None),
+    tier: str | None = Query(None),
+    top_k_agents: int | None = Query(None, ge=1),
+    exclude_mirrors: bool = Query(False),
+    min_pair_games: int | None = Query(None, ge=1),
+    since_ms: int | None = Query(None),
+    until_ms: int | None = Query(None),
+    critic_perspective: str | None = Query(None),
+) -> Response:
+    flt = _build_filter(
+        project=project,
+        source=source,
+        manifest_hash=manifest_hash,
+        mode=mode,
+        exclude_bots=exclude_bots,
+        min_rating=min_rating,
+        max_rating=max_rating,
+        tier=tier,
+        top_k_agents=top_k_agents,
+        exclude_mirrors=exclude_mirrors,
+        min_games=0,
+        min_pair_games=min_pair_games,
+        since_ms=since_ms,
+        until_ms=until_ms,
+        critic_perspective=critic_perspective,
+    )
+    detail = request.app.state.meta_engine.get_artifact_detail(artifact_key, flt)
+    if detail is None:
+        raise HTTPException(
+            status_code=404, detail=f"Artifact '{artifact_key}' not found in meta data"
+        )
+    return _strict_json_response(detail)

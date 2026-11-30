@@ -10,6 +10,7 @@ import { AlertsView } from "./views/alerts.js";
 import { CardsView } from "./views/cards.js";
 import { CompareView } from "./views/compare.js";
 import { LeagueView } from "./views/league.js";
+import { MetaArtifactView } from "./views/meta_artifact.js";
 import { MetaCardView } from "./views/meta_card.js";
 import { MetaView } from "./views/meta.js";
 import { ReplaysView } from "./views/replays.js";
@@ -42,6 +43,15 @@ function parseHash() {
     return {
       route: "meta_card",
       cardKey: decodeURIComponent(parts.slice(2).join("/")),
+      queryStr: queryPart || "",
+      runId: null,
+      compareIds: [],
+    };
+  }
+  if (parts[0] === "meta" && parts[1] === "artifact" && parts[2]) {
+    return {
+      route: "meta_artifact",
+      artifactKey: decodeURIComponent(parts.slice(2).join("/")),
       queryStr: queryPart || "",
       runId: null,
       compareIds: [],
@@ -221,7 +231,7 @@ function App() {
             <span>League</span>
           </button>
           <button
-            class=${`side-btn ${loc.route === "meta" || loc.route === "meta_card" ? "active" : ""}`}
+            class=${`side-btn ${loc.route === "meta" || loc.route === "meta_card" || loc.route === "meta_artifact" ? "active" : ""}`}
             onClick=${() => navigate("#/meta")}
           >
             <span>Meta</span>
@@ -341,6 +351,10 @@ function App() {
                   navigate(
                     `#/meta/card/${encodeURIComponent(cardKey)}${qStr ? `?${qStr}` : ""}`
                   )}
+                onOpenArtifact=${(artifactKey, qStr) =>
+                  navigate(
+                    `#/meta/artifact/${encodeURIComponent(artifactKey)}${qStr ? `?${qStr}` : ""}`
+                  )}
                 onSyncQuery=${(qStr) => {
                   const nextHash = `#/meta${qStr ? `?${qStr}` : ""}`;
                   if (window.location.hash !== nextHash) {
@@ -356,6 +370,32 @@ function App() {
                 queryStr=${loc.queryStr || ""}
                 theme=${theme}
                 onBack=${(qStr) => navigate(`#/meta${qStr ? `?${qStr}` : ""}`)}
+                onOpenCard=${(cardKey) =>
+                  navigate(
+                    `#/meta/card/${encodeURIComponent(cardKey)}${loc.queryStr ? `?${loc.queryStr}` : ""}`
+                  )}
+                onOpenArtifact=${(artifactKey) =>
+                  navigate(
+                    `#/meta/artifact/${encodeURIComponent(artifactKey)}${loc.queryStr ? `?${loc.queryStr}` : ""}`
+                  )}
+              />`
+            : null}
+
+          ${loc.route === "meta_artifact"
+            ? html`<${MetaArtifactView}
+                artifactKey=${loc.artifactKey}
+                queryStr=${loc.queryStr || ""}
+                theme=${theme}
+                onBack=${(qStr) => {
+                  const qs = new URLSearchParams(qStr || "");
+                  if (!qs.get("entity")) qs.set("entity", "artifacts");
+                  const s = qs.toString();
+                  navigate(`#/meta${s ? `?${s}` : ""}`);
+                }}
+                onOpenArtifact=${(artifactKey) =>
+                  navigate(
+                    `#/meta/artifact/${encodeURIComponent(artifactKey)}${loc.queryStr ? `?${loc.queryStr}` : ""}`
+                  )}
                 onOpenCard=${(cardKey) =>
                   navigate(
                     `#/meta/card/${encodeURIComponent(cardKey)}${loc.queryStr ? `?${loc.queryStr}` : ""}`
@@ -415,7 +455,7 @@ function App() {
           <span>League</span>
         </button>
         <button
-          class=${`nav-btn ${loc.route === "meta" || loc.route === "meta_card" ? "active" : ""}`}
+          class=${`nav-btn ${loc.route === "meta" || loc.route === "meta_card" || loc.route === "meta_artifact" ? "active" : ""}`}
           onClick=${() => navigate("#/meta")}
         >
           <span>Meta</span>

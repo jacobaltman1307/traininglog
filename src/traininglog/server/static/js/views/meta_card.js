@@ -21,6 +21,7 @@ export function MetaCardView({
   theme,
   onBack,
   onOpenCard,
+  onOpenArtifact,
 }) {
   const baseParams = useMemo(() => new URLSearchParams(queryStr || ""), [queryStr]);
   const [manifestOverride, setManifestOverride] = useState(
@@ -460,6 +461,59 @@ export function MetaCardView({
                       `}
                 </div>
               </div>
+
+              ${(detail.artifact_synergies || []).length > 0
+                ? html`
+                    <div class="card stack">
+                      <div>
+                        <strong>Artifact Synergies (When Drawn Alongside Artifact)</strong>
+                        <div class="muted" style="font-size:11.5px;">
+                          Win-rate lift and unlock-rate impact when this card is drawn with each Artifact
+                        </div>
+                      </div>
+                      <div class="table-wrap">
+                        <table>
+                          <thead>
+                            <tr>
+                              <th>Artifact</th>
+                              <th>Level</th>
+                              <th>WR</th>
+                              <th>WR Lift</th>
+                              <th>Unlock %</th>
+                              <th>Δ Unlock</th>
+                              <th>Games</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            ${detail.artifact_synergies.map(
+                              (a) => html`
+                                <tr>
+                                  <td>
+                                    <a
+                                      href="javascript:void(0)"
+                                      onClick=${() => onOpenArtifact && onOpenArtifact(a.artifact_key)}
+                                    >
+                                      ${a.display_name || a.artifact_key}
+                                    </a>
+                                    ${a.domain ? html`<span class="muted" style="font-size:11px; margin-left:5px;">${a.domain}</span>` : null}
+                                  </td>
+                                  <td class="mono">${a.level != null ? `L${a.level}` : "—"}</td>
+                                  <td class="mono">${formatPct(a.win_rate)}</td>
+                                  <td class="mono" style=${signedStyle(a.lift, 0.01)}>${formatSignedPct(a.lift)}</td>
+                                  <td class="mono">${formatPct(a.unlock_rate)}</td>
+                                  <td class="mono" style=${signedStyle(a.unlock_rate_lift, 0.015)}>
+                                    ${a.unlock_rate_lift != null ? formatSignedPct(a.unlock_rate_lift) : "—"}
+                                  </td>
+                                  <td class="mono muted">${a.games}</td>
+                                </tr>
+                              `
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  `
+                : null}
 
               <div class="grid-2">
                 <div class="card stack">

@@ -17,6 +17,8 @@ export function QuadrantChart({
   cards,
   yMetric = "drawn_wpa",
   xMetric = "inclusion_rate",
+  itemKeyField = "card_key",
+  sampleLabel = "drawn games",
   theme = "dark",
   height = 280,
   onSelectCard,
@@ -27,24 +29,47 @@ export function QuadrantChart({
 
   const metricLabel = useMemo(() => {
     if (yMetric === "isolated_impact") return "Est. Impact (β)";
+    if (yMetric === "unlock_impact") return "Unlock Impact (β)";
     if (yMetric === "meta_war") return "Meta WAR";
     if (yMetric === "gih_wr") return "GIH Win Rate";
+    if (yMetric === "equipped_wr") return "Equipped Win Rate";
+    if (yMetric === "unlocked_wr") return "Unlocked Win Rate";
+    if (yMetric === "unlock_wpa") return "Unlock WPA";
+    if (yMetric === "survival_unlock_wpa") return "Surv-Adj Unlock WPA";
+    if (yMetric === "critic_unlock_wpa") return "Critic Unlock WPA";
     return "Drawn WPA (IWD)";
   }, [yMetric]);
 
-  const baselineY = yMetric === "gih_wr" ? 0.5 : 0.0;
+  const xLabel = useMemo(() => {
+    if (xMetric === "draw_to_play_rate") return "Draw → Play Rate";
+    if (xMetric === "pick_rate") return "Artifact Pick Rate";
+    if (xMetric === "unlock_rate") return "Artifact Unlock Rate";
+    return "Deck Inclusion Rate";
+  }, [xMetric]);
+
+  const xShortLabel = useMemo(() => {
+    if (xMetric === "pick_rate") return "Pick";
+    if (xMetric === "unlock_rate") return "Unlock";
+    if (xMetric === "draw_to_play_rate") return "Play";
+    return "Inclusion";
+  }, [xMetric]);
+
+  const baselineY =
+    yMetric === "gih_wr" || yMetric === "equipped_wr" || yMetric === "unlocked_wr"
+      ? 0.5
+      : 0.0;
 
   const validPoints = useMemo(() => {
     return (cards || [])
       .filter((c) => Number.isFinite(c[xMetric]) && Number.isFinite(c[yMetric]))
       .map((c) => ({
-        card_key: c.card_key,
-        label: c.display_name || c.card_key,
+        card_key: c[itemKeyField] || c.card_key || c.artifact_key,
+        label: c.display_name || c[itemKeyField] || c.card_key || c.artifact_key,
         x: Number(c[xMetric]),
         y: Number(c[yMetric]),
-        n: Number(c.games_drawn || c.games_in_deck || 0),
+        n: Number(c.games_drawn || c.games_equipped || c.games_in_deck || 0),
       }));
-  }, [cards, xMetric, yMetric]);
+  }, [cards, xMetric, yMetric, itemKeyField]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -173,11 +198,7 @@ export function QuadrantChart({
       ctx.fillStyle = muted;
       ctx.font = "11px system-ui, sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText(
-        xMetric === "draw_to_play_rate" ? "Draw → Play Rate" : "Deck Inclusion Rate",
-        padL + plotW / 2,
-        height - 4
-      );
+      ctx.fillText(xLabel, padL + plotW / 2, height - 4);
 
       // Scatter dots
       const maxN = Math.max(1, ...validPoints.map((p) => p.n));
@@ -265,13 +286,13 @@ export function QuadrantChart({
             >
               <div style="font-weight:700;">${hoverInfo.label}</div>
               <div class="mono" style="font-size:11px;">
-                Inclusion: ${(hoverInfo.x * 100).toFixed(1)}% · ${metricLabel}:
+                ${xShortLabel}: ${(hoverInfo.x * 100).toFixed(1)}% · ${metricLabel}:
                 ${yMetric === "meta_war"
                   ? hoverInfo.y.toFixed(2)
                   : `${(hoverInfo.y * 100).toFixed(1)}%`}
               </div>
               <div class="muted" style="font-size:10.5px;">
-                ${hoverInfo.n} drawn games · click to open dossier
+                ${hoverInfo.n} ${sampleLabel} · click to open dossier
               </div>
             </div>
           `

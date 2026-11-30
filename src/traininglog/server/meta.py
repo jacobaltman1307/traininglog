@@ -77,6 +77,8 @@ class MetaFilter:
     mana_cost_max: int | None = None
     tag: str | None = None
     critic_perspective: str | None = None
+    artifact_level: int | None = None
+    domain: str | None = None
 
     def canonical_key(self, prefix: str, project_id: str | None, extra: str = "") -> str:
         payload = asdict(self)
@@ -236,9 +238,12 @@ class MetaAnalyticsEngine:
                         "tiers": [],
                         "factions": [],
                         "card_types": [],
+                        "artifact_domains": [],
+                        "artifact_levels": [],
                         "critic_perspectives": [],
                         "rating_range": {"min": None, "max": None},
                         "total_games": 0,
+                        "total_artifact_games": 0,
                         "defaults": {"source": None, "manifest_hash": None},
                     }
 
@@ -339,11 +344,49 @@ class MetaAnalyticsEngine:
                     (project_id,),
                 ).fetchall()
 
+                art_domains = conn.execute(
+                    """
+                    SELECT DISTINCT domain
+                    FROM meta_artifact_catalog
+                    WHERE project_id = ? AND domain IS NOT NULL AND domain != ''
+                    ORDER BY domain ASC
+                    """,
+                    (project_id,),
+                ).fetchall()
+
+                art_levels = conn.execute(
+                    """
+                    SELECT DISTINCT level FROM (
+                        SELECT level FROM meta_artifact_catalog
+                        WHERE project_id = ? AND level IS NOT NULL
+                        UNION
+                        SELECT ga.level FROM meta_game_artifacts ga
+                        JOIN meta_game_players gp ON gp.id = ga.game_player_id
+                        JOIN meta_games g ON g.id = gp.game_id
+                        WHERE g.project_id = ?
+                    )
+                    ORDER BY level ASC
+                    """,
+                    (project_id, project_id),
+                ).fetchall()
+
+                art_games_row = conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT gp.game_id) AS cnt
+                    FROM meta_game_artifacts ga
+                    JOIN meta_game_players gp ON gp.id = ga.game_player_id
+                    JOIN meta_games g ON g.id = gp.game_id
+                    WHERE g.project_id = ?
+                    """,
+                    (project_id,),
+                ).fetchone()
+
             sources = [dict(r) for r in src_rows]
             manifests = [dict(r) for r in man_rows]
             default_source = sources[0]["source"] if sources else None
             default_manifest = manifests[0]["manifest_hash"] if manifests else None
             total_games = sum(int(r["games"] or 0) for r in sources)
+            total_artifact_games = int(art_games_row["cnt"] or 0) if art_games_row else 0
 
             return {
                 "project": str(proj_row["name"]) if proj_row else project,
@@ -355,12 +398,15 @@ class MetaAnalyticsEngine:
                 "tiers": [str(r["tier"]) for r in tier_rows],
                 "factions": [str(r["faction"]) for r in cat_factions],
                 "card_types": [str(r["card_type"]) for r in cat_types],
+                "artifact_domains": [str(r["domain"]) for r in art_domains],
+                "artifact_levels": [int(r["level"]) for r in art_levels if r["level"] is not None],
                 "critic_perspectives": [str(r["critic_perspective"]) for r in persp_rows],
                 "rating_range": {
                     "min": rating_row["min_r"] if rating_row else None,
                     "max": rating_row["max_r"] if rating_row else None,
                 },
                 "total_games": total_games,
+                "total_artifact_games": total_artifact_games,
                 "defaults": {
                     "source": default_source,
                     "manifest_hash": default_manifest,
@@ -447,8 +493,84 @@ class MetaAnalyticsEngine:
                 return False
         return True
 
+    def _load_artifact_catalog_map(
+        self, project_id: str, manifest_hash: str | None
+    ) -> dict[int, dict[str, Any]]:
+        with self.db.read_connection() as conn:
+            if manifest_hash and manifest_hash != "all":
+                rows = conn.execute(
+                    """
+                    SELECT ma.artifact_id, a.artifact_key, ma.display_name, ma.level, ma.domain,
+                           ma.unlock_event, ma.unlock_amount, ma.unlock_scope,
+                           ma.prerequisites_json, ma.unlock_text, ma.ability_value,
+                           ma.ability_value_aux, ma.text, ma.numeric_id, ma.extra_json
+                    FROM meta_artifact_catalog ma
+                    JOIN meta_artifacts a ON a.id = ma.artifact_id
+                    WHERE ma.project_id = ? AND ma.manifest_hash = ?
+                    """,
+                    (project_id, manifest_hash),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT ma.artifact_id, a.artifact_key, ma.display_name, ma.level, ma.domain,
+                           ma.unlock_event, ma.unlock_amount, ma.unlock_scope,
+                           ma.prerequisites_json, ma.unlock_text, ma.ability_value,
+                           ma.ability_value_aux, ma.text, ma.numeric_id, ma.extra_json,
+                           mm.updated_at
+                    FROM meta_artifact_catalog ma
+                    JOIN meta_artifacts a ON a.id = ma.artifact_id
+                    LEFT JOIN meta_manifests mm
+                        ON mm.project_id = ma.project_id AND mm.manifest_hash = ma.manifest_hash
+                    WHERE ma.project_id = ?
+                    ORDER BY COALESCE(mm.updated_at, 0) ASC
+                    """,
+                    (project_id,),
+                ).fetchall()
+
+        catalog: dict[int, dict[str, Any]] = {}
+        for r in rows:
+            aid = int(r["artifact_id"])
+            catalog[aid] = {
+                "artifact_id": aid,
+                "artifact_key": str(r["artifact_key"]),
+                "display_name": str(r["display_name"]),
+                "level": r["level"],
+                "domain": r["domain"],
+                "unlock_event": r["unlock_event"],
+                "unlock_amount": r["unlock_amount"],
+                "unlock_scope": r["unlock_scope"],
+                "prerequisites": json.loads(r["prerequisites_json"] or "[]"),
+                "unlock_text": str(r["unlock_text"] or ""),
+                "ability_value": r["ability_value"],
+                "ability_value_aux": r["ability_value_aux"],
+                "text": str(r["text"] or ""),
+                "numeric_id": r["numeric_id"],
+                "extra": json.loads(r["extra_json"] or "{}"),
+            }
+        return catalog
+
+    def _artifact_matches_catalog_filter(
+        self, cat: dict[str, Any] | None, observed_level: int | None, flt: MetaFilter
+    ) -> bool:
+        if flt.artifact_level is not None:
+            lvl = cat.get("level") if (cat and cat.get("level") is not None) else observed_level
+            if lvl is None or int(lvl) != int(flt.artifact_level):
+                return False
+        if flt.domain:
+            dom = str((cat or {}).get("domain") or "").lower()
+            if dom != flt.domain.lower():
+                return False
+        return True
+
     def _load_filtered_dataset(
-        self, flt: MetaFilter, project_id: str, *, include_plays: bool = True
+        self,
+        flt: MetaFilter,
+        project_id: str,
+        *,
+        include_plays: bool = True,
+        include_artifacts: bool = True,
+        include_artifact_triggers: bool = False,
     ) -> dict[str, Any]:
         clauses = ["g.project_id = ?"]
         params: list[Any] = [project_id]
@@ -493,6 +615,13 @@ class MetaAnalyticsEngine:
             ).fetchall()
             id_to_key = {int(r[0]): str(r[1]) for r in card_rows}
             key_to_id = {str(r[1]): int(r[0]) for r in card_rows}
+
+            art_rows = conn.execute(
+                "SELECT id, artifact_key FROM meta_artifacts WHERE project_id = ?",
+                (project_id,),
+            ).fetchall()
+            art_id_to_key = {int(r[0]): str(r[1]) for r in art_rows}
+            art_key_to_id = {str(r[1]): int(r[0]) for r in art_rows}
 
             game_rows = conn.execute(
                 f"""
@@ -600,9 +729,20 @@ class MetaAnalyticsEngine:
             # cid -> {lanes, global_plays, lane_contexts, turns, all_plays_turn_sum, all_plays_count}
             play_agg: dict[int, dict[str, Any]] = {}
 
+            # Compact artifact tuples per gp_id:
+            # (artifact_id, slot, level, unlocked, unlock_round, unlock_turn,
+            #  final_progress, unlock_target, trigger_count,
+            #  unlock_win_prob_before, unlock_win_prob_after,
+            #  critic_trigger_wpa_sum, critic_trigger_wpa_count)
+            artifacts_by_gp: dict[int, list[tuple[Any, ...]]] = defaultdict(list)
+
+            # Optional streamed per-artifact trigger aggregates:
+            # aid -> {rounds: round -> [triggers, wins, wpa_sum, wpa_cnt]}
+            art_trigger_agg: dict[int, dict[str, Any]] = {}
+
             if filtered_gp_ids:
                 gp_play_ctx: dict[int, tuple[float, bool]] = {}
-                if include_plays:
+                if include_plays or include_artifact_triggers:
                     for g in filtered_games:
                         persp = g[3]
                         use_critic = (
@@ -630,6 +770,48 @@ class MetaAnalyticsEngine:
                     )
                     for row in gc_cur:
                         cards_by_gp[row[0]].append(row[1:])
+
+                    if include_artifacts and art_id_to_key:
+                        ga_cur = conn.execute(
+                            f"""
+                            SELECT game_player_id, artifact_id, slot, level, unlocked,
+                                   unlock_round, unlock_turn, final_progress, unlock_target,
+                                   trigger_count, unlock_win_prob_before, unlock_win_prob_after,
+                                   critic_trigger_wpa_sum, critic_trigger_wpa_count
+                            FROM meta_game_artifacts
+                            WHERE game_player_id IN ({ph})
+                            """,
+                            tuple(chunk),
+                        )
+                        for row in ga_cur:
+                            artifacts_by_gp[row[0]].append(row[1:])
+
+                    if include_artifact_triggers and art_id_to_key:
+                        at_cur = conn.execute(
+                            f"""
+                            SELECT game_player_id, artifact_id, round, turn,
+                                   win_prob_before, win_prob_after
+                            FROM meta_artifact_triggers
+                            WHERE game_player_id IN ({ph})
+                            """,
+                            tuple(chunk),
+                        )
+                        for gp_id, aid, round_v, turn_v, wp_b, wp_a in at_cur:
+                            sc, use_critic = gp_play_ctx[gp_id]
+                            ta = art_trigger_agg.get(aid)
+                            if ta is None:
+                                ta = {
+                                    "rounds": defaultdict(lambda: [0, 0.0, 0.0, 0]),
+                                }
+                                art_trigger_agg[aid] = ta
+                            r_num = int(round_v or turn_v or 0)
+                            r_bucket = min(13, max(1, r_num)) if r_num > 0 else 1
+                            rb = ta["rounds"][r_bucket]
+                            rb[0] += 1
+                            rb[1] += sc
+                            if use_critic and wp_b is not None and wp_a is not None:
+                                rb[2] += float(wp_a) - float(wp_b)
+                                rb[3] += 1
 
                     if include_plays:
                         cp_cur = conn.execute(
@@ -694,14 +876,24 @@ class MetaAnalyticsEngine:
                                     ctx_arr[3] += 1
 
         catalog = self._load_catalog_map(project_id, flt.manifest_hash)
+        artifact_catalog = (
+            self._load_artifact_catalog_map(project_id, flt.manifest_hash)
+            if include_artifacts
+            else {}
+        )
         return {
             "project_id": project_id,
             "id_to_key": id_to_key,
             "key_to_id": key_to_id,
             "catalog": catalog,
+            "art_id_to_key": art_id_to_key,
+            "art_key_to_id": art_key_to_id,
+            "artifact_catalog": artifact_catalog,
             "games": filtered_games,
             "cards_by_gp": cards_by_gp,
             "play_agg": play_agg,
+            "artifacts_by_gp": artifacts_by_gp,
+            "art_trigger_agg": art_trigger_agg,
             "perspectives": perspectives,
             "selected_perspective": selected_perspective,
             "num_lanes": num_lanes,
@@ -816,6 +1008,377 @@ class MetaAnalyticsEngine:
             if math.isfinite(val):
                 out[cid] = val
         return out
+
+    @staticmethod
+    def _compute_ridge_impact_joint(
+        games: list[tuple[Any, ...]],
+        cards_by_gp: dict[int, list[tuple[Any, ...]]],
+        card_ids: list[int],
+        artifacts_by_gp: dict[int, list[tuple[Any, ...]]],
+        artifact_ids: list[int],
+        unlockable_artifact_ids: list[int] | None = None,
+    ) -> tuple[dict[int, float], dict[int, float], dict[int, float]]:
+        """Joint Ridge regression over cards drawn + artifacts equipped (+ optional L2/L3 unlocked)."""
+        if not artifact_ids:
+            card_imp = MetaAnalyticsEngine._compute_ridge_impact(games, cards_by_gp, card_ids)
+            return card_imp, {}, {}
+        if len(games) < 5:
+            return {}, {}, {}
+
+        cid_to_col = {cid: idx for idx, cid in enumerate(card_ids)}
+        aid_to_col = {aid: idx for idx, aid in enumerate(artifact_ids)}
+        unlock_ids = list(unlockable_artifact_ids or [])
+        uaid_to_col = {aid: idx for idx, aid in enumerate(unlock_ids)}
+
+        n_cards = len(card_ids)
+        n_arts = len(artifact_ids)
+        n_unlock = len(unlock_ids)
+
+        def _fit(include_unlocks: bool) -> np.ndarray | None:
+            n_cols = 2 + n_cards + n_arts + (n_unlock if include_unlocks else 0)
+            batch_cap = 4096
+            x_buf = np.zeros((batch_cap, n_cols), dtype=np.float64)
+            y_buf = np.zeros(batch_cap, dtype=np.float64)
+            xtx = np.zeros((n_cols, n_cols), dtype=np.float64)
+            xty = np.zeros(n_cols, dtype=np.float64)
+            row_idx = 0
+            total_rows = 0
+
+            def _flush() -> None:
+                nonlocal row_idx, xtx, xty
+                if row_idx == 0:
+                    return
+                xc = x_buf[:row_idx]
+                yc = y_buf[:row_idx]
+                xtx += xc.T @ xc
+                xty += xc.T @ yc
+                xc.fill(0.0)
+                row_idx = 0
+
+            art_off = 2 + n_cards
+            unl_off = art_off + n_arts
+
+            for g in games:
+                players = g[5]
+                k = len(players)
+                if k == 2:
+                    p0, p1 = players[0], players[1]
+                    r = row_idx
+                    x_buf[r, 0] = 1.0
+                    if p0[4] is not None and p1[4] is not None:
+                        x_buf[r, 1] = (p0[4] - p1[4]) / 400.0
+                    for gc in cards_by_gp.get(p0[0], ()):
+                        if gc[5] > 0:
+                            col = cid_to_col.get(gc[0])
+                            if col is not None:
+                                x_buf[r, 2 + col] += 1.0
+                    for gc in cards_by_gp.get(p1[0], ()):
+                        if gc[5] > 0:
+                            col = cid_to_col.get(gc[0])
+                            if col is not None:
+                                x_buf[r, 2 + col] -= 1.0
+                    for ga in artifacts_by_gp.get(p0[0], ()):
+                        acol = aid_to_col.get(ga[0])
+                        if acol is not None:
+                            x_buf[r, art_off + acol] += 1.0
+                        if include_unlocks and ga[3]:
+                            ucol = uaid_to_col.get(ga[0])
+                            if ucol is not None:
+                                x_buf[r, unl_off + ucol] += 1.0
+                    for ga in artifacts_by_gp.get(p1[0], ()):
+                        acol = aid_to_col.get(ga[0])
+                        if acol is not None:
+                            x_buf[r, art_off + acol] -= 1.0
+                        if include_unlocks and ga[3]:
+                            ucol = uaid_to_col.get(ga[0])
+                            if ucol is not None:
+                                x_buf[r, unl_off + ucol] -= 1.0
+                    y_buf[r] = p0[8] - 0.5
+                    row_idx += 1
+                    total_rows += 1
+                    if row_idx >= batch_cap:
+                        _flush()
+                elif k > 2:
+                    mean_score = sum(p[8] for p in players) / k
+                    rated = [p[4] for p in players if p[4] is not None]
+                    mean_rating = sum(rated) / len(rated) if rated else None
+                    inv_k = 1.0 / k
+
+                    mean_drawn: dict[int, float] = defaultdict(float)
+                    mean_art_eq: dict[int, float] = defaultdict(float)
+                    mean_art_un: dict[int, float] = defaultdict(float)
+                    for p in players:
+                        for gc in cards_by_gp.get(p[0], ()):
+                            if gc[5] > 0:
+                                mean_drawn[gc[0]] += inv_k
+                        for ga in artifacts_by_gp.get(p[0], ()):
+                            mean_art_eq[ga[0]] += inv_k
+                            if include_unlocks and ga[3]:
+                                mean_art_un[ga[0]] += inv_k
+
+                    for p in players:
+                        r = row_idx
+                        x_buf[r, 0] = 1.0 if p[1] == 0 else 0.0
+                        if mean_rating is not None and p[4] is not None:
+                            x_buf[r, 1] = (p[4] - mean_rating) / 400.0
+                        p_drawn = {gc[0] for gc in cards_by_gp.get(p[0], ()) if gc[5] > 0}
+                        for cid, avg_d in mean_drawn.items():
+                            col = cid_to_col.get(cid)
+                            if col is not None:
+                                x_buf[r, 2 + col] = (1.0 if cid in p_drawn else 0.0) - avg_d
+                        p_arts = artifacts_by_gp.get(p[0], ())
+                        p_eq = {ga[0] for ga in p_arts}
+                        for aid, avg_a in mean_art_eq.items():
+                            acol = aid_to_col.get(aid)
+                            if acol is not None:
+                                x_buf[r, art_off + acol] = (1.0 if aid in p_eq else 0.0) - avg_a
+                        if include_unlocks:
+                            p_un = {ga[0] for ga in p_arts if ga[3]}
+                            for aid, avg_u in mean_art_un.items():
+                                ucol = uaid_to_col.get(aid)
+                                if ucol is not None:
+                                    x_buf[r, unl_off + ucol] = (1.0 if aid in p_un else 0.0) - avg_u
+                        y_buf[r] = p[8] - mean_score
+                        row_idx += 1
+                        total_rows += 1
+                        if row_idx >= batch_cap:
+                            _flush()
+
+            _flush()
+            if total_rows < 5:
+                return None
+
+            reg = np.zeros(n_cols, dtype=np.float64)
+            reg[0] = 1e-4
+            reg[1] = 1e-4
+            reg[2:] = _RIDGE_LAMBDA
+            xtx += np.diag(reg)
+
+            try:
+                return np.linalg.solve(xtx, xty)
+            except np.linalg.LinAlgError:
+                beta, *_ = np.linalg.lstsq(xtx, xty, rcond=None)
+                return beta
+
+        beta_eq = _fit(False)
+        if beta_eq is None:
+            return {}, {}, {}
+
+        card_out: dict[int, float] = {}
+        for cid, col in cid_to_col.items():
+            val = float(beta_eq[2 + col])
+            if math.isfinite(val):
+                card_out[cid] = val
+
+        art_eq_out: dict[int, float] = {}
+        art_off = 2 + n_cards
+        for aid, col in aid_to_col.items():
+            val = float(beta_eq[art_off + col])
+            if math.isfinite(val):
+                art_eq_out[aid] = val
+
+        art_un_out: dict[int, float] = {}
+        if n_unlock > 0:
+            beta_un = _fit(True)
+            if beta_un is not None:
+                unl_off = art_off + n_arts
+                for aid, col in uaid_to_col.items():
+                    val = float(beta_un[unl_off + col])
+                    if math.isfinite(val):
+                        art_un_out[aid] = val
+
+        return card_out, art_eq_out, art_un_out
+
+    @staticmethod
+    def _compute_card_artifact_synergies(
+        games: list[tuple[Any, ...]],
+        cards_by_gp: dict[int, list[tuple[Any, ...]]],
+        artifacts_by_gp: dict[int, list[tuple[Any, ...]]],
+        card_base_wr: dict[int, float],
+        art_base_wr: dict[int, float],
+        art_unlock_rate: dict[int, float],
+        art_avg_unlock_round: dict[int, float | None],
+        base_wr: float,
+        min_pair_games: int,
+    ) -> dict[tuple[int, int], dict[str, Any]]:
+        """Bidirectional Card (drawn) <-> Artifact (equipped) WR lift + unlock-enabler metrics."""
+        # (cid, aid) -> [games, wins, unlocked_n, unlock_round_sum, unlock_round_cnt]
+        acc: dict[tuple[int, int], list[float]] = {}
+        card_freq: dict[int, int] = defaultdict(int)
+        art_freq: dict[int, int] = defaultdict(int)
+        total_art_pg = 0
+
+        for g in games:
+            for p in g[5]:
+                gp_id = p[0]
+                arts = artifacts_by_gp.get(gp_id)
+                if not arts:
+                    continue
+                total_art_pg += 1
+                sc = p[8]
+                drawn_cids = [gc[0] for gc in cards_by_gp.get(gp_id, ()) if gc[5] > 0]
+                for cid in drawn_cids:
+                    card_freq[cid] += 1
+                for ga in arts:
+                    aid = ga[0]
+                    art_freq[aid] += 1
+                    is_un = 1.0 if ga[3] else 0.0
+                    u_round = ga[4]
+                    for cid in drawn_cids:
+                        k = (cid, aid)
+                        rec = acc.get(k)
+                        if rec is None:
+                            rec = [0.0, 0.0, 0.0, 0.0, 0.0]
+                            acc[k] = rec
+                        rec[0] += 1.0
+                        rec[1] += sc
+                        rec[2] += is_un
+                        if ga[3] and u_round is not None and int(u_round) > 0:
+                            rec[3] += float(u_round)
+                            rec[4] += 1.0
+
+        if total_art_pg == 0:
+            return {}
+
+        logit_base = _logit(base_wr)
+        out: dict[tuple[int, int], dict[str, Any]] = {}
+        for (cid, aid), (n_f, wins_f, un_f, ur_sum, ur_cnt) in acc.items():
+            n = int(round(n_f))
+            if n < min_pair_games:
+                continue
+            wr = wins_f / n
+            pc = card_base_wr.get(cid, base_wr)
+            pa = art_base_wr.get(aid, base_wr)
+            p_exp = _sigmoid(_logit(pc) + _logit(pa) - logit_base)
+            raw_lift = wr - p_exp
+            shrunk_lift = (n / (n + _SYNERGY_SHRINK_K)) * raw_lift
+
+            fc = max(1, card_freq.get(cid, 1)) / max(1, total_art_pg)
+            fa = max(1, art_freq.get(aid, 1)) / max(1, total_art_pg)
+            fca = max(1e-9, n / max(1, total_art_pg))
+            pmi = math.log2(max(1e-9, fca / max(1e-9, fc * fa)))
+
+            u_rate = un_f / n
+            base_u = art_unlock_rate.get(aid)
+            unlock_rate_lift_raw: float | None = None
+            unlock_rate_lift: float | None = None
+            if base_u is not None and base_u < 0.999:
+                unlock_rate_lift_raw = u_rate - base_u
+                unlock_rate_lift = (n / (n + _WPA_SHRINK_K)) * unlock_rate_lift_raw
+
+            avg_ur = (ur_sum / ur_cnt) if ur_cnt > 0 else None
+            base_ur = art_avg_unlock_round.get(aid)
+            speed_delta = (
+                (avg_ur - base_ur) if (avg_ur is not None and base_ur is not None) else None
+            )
+
+            out[(cid, aid)] = {
+                "games": n,
+                "wins": wins_f,
+                "win_rate": wr,
+                "expected_wr": p_exp,
+                "lift_raw": raw_lift,
+                "lift": shrunk_lift,
+                "pmi": pmi,
+                "unlock_rate": u_rate,
+                "unlock_rate_lift_raw": unlock_rate_lift_raw,
+                "unlock_rate_lift": unlock_rate_lift,
+                "avg_unlock_round": avg_ur,
+                "unlock_speed_delta": speed_delta,
+            }
+        return out
+
+    @staticmethod
+    def _compute_artifact_pair_metrics(
+        games: list[tuple[Any, ...]],
+        artifacts_by_gp: dict[int, list[tuple[Any, ...]]],
+        art_base_wr: dict[int, float],
+        base_wr: float,
+        min_pair_games: int,
+    ) -> dict[str, dict[tuple[int, int], dict[str, Any]]]:
+        """Same-player Artifact<->Artifact pairings and 1v1 opponent Artifact counters."""
+        pair_counts: dict[tuple[int, int], list[float]] = {}
+        counter_counts: dict[tuple[int, int], list[float]] = {}
+        art_freq: dict[int, int] = defaultdict(int)
+        total_art_pg = 0
+
+        def _acc(store: dict[tuple[int, int], list[float]], k: tuple[int, int], sc: float) -> None:
+            rec = store.get(k)
+            if rec is None:
+                store[k] = [1.0, sc]
+            else:
+                rec[0] += 1.0
+                rec[1] += sc
+
+        for g in games:
+            players = g[5]
+            for p in players:
+                arts = artifacts_by_gp.get(p[0])
+                if not arts:
+                    continue
+                total_art_pg += 1
+                sc = p[8]
+                aids = sorted({ga[0] for ga in arts})
+                for aid in aids:
+                    art_freq[aid] += 1
+                for i in range(len(aids)):
+                    for j in range(i + 1, len(aids)):
+                        _acc(pair_counts, (aids[i], aids[j]), sc)
+
+            if len(players) == 2:
+                p0, p1 = players[0], players[1]
+                a0 = [ga[0] for ga in artifacts_by_gp.get(p0[0], ())]
+                a1 = [ga[0] for ga in artifacts_by_gp.get(p1[0], ())]
+                if a0 and a1:
+                    s0, s1 = p0[8], p1[8]
+                    for x in a0:
+                        for y in a1:
+                            if x == y:
+                                continue
+                            _acc(counter_counts, (x, y), s0)
+                            _acc(counter_counts, (y, x), s1)
+
+        if total_art_pg == 0:
+            return {"pairs": {}, "counters": {}}
+
+        logit_base = _logit(base_wr)
+
+        def _finalize(
+            store: dict[tuple[int, int], list[float]], *, is_counter: bool = False
+        ) -> dict[tuple[int, int], dict[str, Any]]:
+            out: dict[tuple[int, int], dict[str, Any]] = {}
+            for (a, b), (n_f, wins_f) in store.items():
+                n = int(round(n_f))
+                if n < min_pair_games:
+                    continue
+                wr = wins_f / n
+                pa = art_base_wr.get(a, base_wr)
+                pb = art_base_wr.get(b, base_wr)
+                if is_counter:
+                    p_exp = _sigmoid(_logit(pa) + _logit(1.0 - pb) - _logit(0.5))
+                else:
+                    p_exp = _sigmoid(_logit(pa) + _logit(pb) - logit_base)
+                raw_lift = wr - p_exp
+                shrunk_lift = (n / (n + _SYNERGY_SHRINK_K)) * raw_lift
+                fa = max(1, art_freq.get(a, 1)) / max(1, total_art_pg)
+                fb = max(1, art_freq.get(b, 1)) / max(1, total_art_pg)
+                fab = max(1e-9, n / max(1, total_art_pg))
+                pmi = math.log2(max(1e-9, fab / max(1e-9, fa * fb)))
+                out[(a, b)] = {
+                    "games": n,
+                    "wins": wins_f,
+                    "win_rate": wr,
+                    "expected_wr": p_exp,
+                    "lift_raw": raw_lift,
+                    "lift": shrunk_lift,
+                    "pmi": pmi,
+                }
+            return out
+
+        return {
+            "pairs": _finalize(pair_counts, is_counter=False),
+            "counters": _finalize(counter_counts, is_counter=True),
+        }
 
     @staticmethod
     def _compute_pair_metrics(
@@ -1361,7 +1924,14 @@ class MetaAnalyticsEngine:
             st["all_plays_count"] = pa["all_plays_count"]
 
         all_card_ids = sorted(stats.keys())
-        impact_map = self._compute_ridge_impact(games, cards_by_gp, all_card_ids)
+        artifacts_by_gp = ds.get("artifacts_by_gp") or {}
+        art_id_to_key = ds.get("art_id_to_key") or {}
+        art_catalog = ds.get("artifact_catalog") or {}
+        all_art_ids = sorted({ga[0] for alist in artifacts_by_gp.values() for ga in alist})
+
+        impact_map, _, _ = self._compute_ridge_impact_joint(
+            games, cards_by_gp, all_card_ids, artifacts_by_gp, all_art_ids
+        )
 
         card_base_wr = {
             cid: (_safe_div(st["drawn_wins"], st["drawn_games"]) or base_wr)
@@ -1376,9 +1946,57 @@ class MetaAnalyticsEngine:
             games, cards_by_gp, card_base_wr, base_wr, eff_min_pair, all_card_ids
         )
 
+        # Compute Card <-> Artifact synergies when artifacts are present
+        card_art_syns_map: dict[tuple[int, int], dict[str, Any]] = {}
+        if all_art_ids:
+            art_wr_acc: dict[int, list[float]] = {}
+            art_ur_acc: dict[int, list[float]] = {}
+            for g in games:
+                for p in g[5]:
+                    sc = p[8]
+                    for ga in artifacts_by_gp.get(p[0], ()):
+                        aid = ga[0]
+                        rec = art_wr_acc.get(aid)
+                        if rec is None:
+                            art_wr_acc[aid] = [1.0, sc, 1.0 if ga[3] else 0.0]
+                        else:
+                            rec[0] += 1.0
+                            rec[1] += sc
+                            rec[2] += 1.0 if ga[3] else 0.0
+                        if ga[3] and ga[4] is not None and int(ga[4]) > 0:
+                            ur = art_ur_acc.get(aid)
+                            if ur is None:
+                                art_ur_acc[aid] = [float(ga[4]), 1.0]
+                            else:
+                                ur[0] += float(ga[4])
+                                ur[1] += 1.0
+            art_base_wr_map = {
+                aid: (rec[1] / rec[0]) if rec[0] > 0 else base_wr
+                for aid, rec in art_wr_acc.items()
+            }
+            art_unlock_rate_map = {
+                aid: (rec[2] / rec[0]) if rec[0] > 0 else 0.0
+                for aid, rec in art_wr_acc.items()
+            }
+            art_avg_ur_map = {
+                aid: (ur[0] / ur[1]) if ur[1] > 0 else None
+                for aid, ur in art_ur_acc.items()
+            }
+            card_art_syns_map = self._compute_card_artifact_synergies(
+                games,
+                cards_by_gp,
+                artifacts_by_gp,
+                card_base_wr,
+                art_base_wr_map,
+                art_unlock_rate_map,
+                art_avg_ur_map,
+                base_wr,
+                eff_min_pair,
+            )
+
         # Build per-card synergy lookup
         card_synergies: dict[int, dict[str, list[dict[str, Any]]]] = {
-            cid: {"played": [], "same_lane": [], "deck": [], "counters": []}
+            cid: {"played": [], "same_lane": [], "deck": [], "counters": [], "artifacts": []}
             for cid in all_card_ids
         }
         for level in ("played", "same_lane", "deck"):
@@ -1392,6 +2010,21 @@ class MetaAnalyticsEngine:
             if a in card_synergies:
                 card_synergies[a]["counters"].append(
                     {"opponent": id_to_key.get(b, str(b)), "opponent_id": b, **m}
+                )
+
+        for (cid, aid), m in card_art_syns_map.items():
+            if cid in card_synergies:
+                akey = art_id_to_key.get(aid, str(aid))
+                acat = art_catalog.get(aid)
+                card_synergies[cid]["artifacts"].append(
+                    {
+                        "artifact_key": akey,
+                        "display_name": acat["display_name"] if acat else akey,
+                        "level": acat.get("level") if acat else None,
+                        "domain": acat.get("domain") if acat else None,
+                        "artifact_id": aid,
+                        **m,
+                    }
                 )
 
         cards_out: list[dict[str, Any]] = []
@@ -1672,11 +2305,28 @@ class MetaAnalyticsEngine:
             items.sort(key=lambda x: x["lift"], reverse=reverse)
             return items[:limit]
 
+        ca_items = [
+            {
+                "card_key": id_to_key.get(cid, str(cid)),
+                "card_a": id_to_key.get(cid, str(cid)),
+                "artifact_key": art_id_to_key.get(aid, str(aid)),
+                "card_b": art_id_to_key.get(aid, str(aid)),
+                "artifact_display_name": (
+                    art_catalog[aid]["display_name"]
+                    if aid in art_catalog
+                    else art_id_to_key.get(aid, str(aid))
+                ),
+                **m,
+            }
+            for (cid, aid), m in card_art_syns_map.items()
+        ]
         global_synergies = {
             "played": _top_pairs("played", reverse=True),
             "played_anti": _top_pairs("played", reverse=False),
             "same_lane": _top_pairs("same_lane", reverse=True),
             "deck": _top_pairs("deck", reverse=True),
+            "card_artifact": sorted(ca_items, key=lambda x: x["lift"], reverse=True)[:40],
+            "card_artifact_anti": sorted(ca_items, key=lambda x: x["lift"])[:40],
             "counters": sorted(
                 [
                     {
@@ -1745,6 +2395,9 @@ class MetaAnalyticsEngine:
             if level == "counters":
                 positive = sorted(syn.get("counters", []), key=lambda x: x["lift"], reverse=True)[:limit]
                 negative = sorted(syn.get("counters", []), key=lambda x: x["lift"])[:limit]
+            elif level == "card_artifact":
+                positive = syn.get("card_artifact", [])[:limit]
+                negative = syn.get("card_artifact_anti", [])[:limit]
             elif level == "same_lane":
                 positive = syn.get("same_lane", [])[:limit]
                 negative = sorted(syn.get("same_lane", []), key=lambda x: x["lift"])[:limit]
@@ -1897,6 +2550,11 @@ class MetaAnalyticsEngine:
                     "worst_against": [c for c in counters_sorted if c["lift"] < 0][:8],
                     "best_against": [c for c in reversed(counters_sorted) if c["lift"] > 0][:8],
                 },
+                "artifact_synergies": sorted(
+                    syns.get("artifacts", []),
+                    key=lambda x: x["lift"],
+                    reverse=True,
+                )[:12],
                 "top_decks": top_decks,
                 "trend": trend,
             }
@@ -2105,6 +2763,1504 @@ class MetaAnalyticsEngine:
                 key=lambda d: (
                     -(abs(d["delta_drawn_wpa"]) if d["delta_drawn_wpa"] is not None else 0.0),
                     -abs(d["delta_inclusion"]),
+                )
+            )
+            return {
+                "project_id": project_id,
+                "manifest_a": manifest_a,
+                "manifest_b": manifest_b,
+                "games_a": ov_a["kpis"]["games"],
+                "games_b": ov_b["kpis"]["games"],
+                "diffs": diffs,
+            }
+
+        res = self._cached_or_compute(ck, project_id, wm, _compute)
+        assert res is not None
+        return res
+
+    # ------------------------------------------------------------------
+    # Artifact & Loadout Meta Analytics
+    # ------------------------------------------------------------------
+
+    def _compute_artifacts_full_state(
+        self, flt: MetaFilter, *, include_triggers: bool = False
+    ) -> dict[str, Any]:
+        project_id = self.db.resolve_project_id(flt.project)
+        empty = {
+            "project": flt.project,
+            "project_id": project_id,
+            "kpis": {
+                "games": 0,
+                "player_games": 0,
+                "artifacts": 0,
+                "loadouts": 0,
+                "avg_rounds": 0.0,
+                "avg_unlocked_per_game": 0.0,
+                "l2_unlock_rate": None,
+                "l3_unlock_rate": None,
+                "p1_win_rate": None,
+                "base_win_rate": 0.5,
+                "critic_coverage_pct": 0.0,
+                "critic_perspective": flt.critic_perspective,
+                "available_perspectives": [],
+            },
+            "artifacts": [],
+            "loadouts": [],
+            "loadout_matchups": [],
+            "synergies": {
+                "card_artifact": [],
+                "card_artifact_anti": [],
+                "artifact_pair": [],
+                "artifact_pair_anti": [],
+                "artifact_counters": [],
+            },
+            "_internal": None,
+        }
+        if not project_id:
+            return empty
+        with self._compute_sem:
+            return self._compute_artifacts_full_state_impl(
+                flt, project_id, include_triggers=include_triggers
+            )
+
+    def _compute_artifacts_full_state_impl(
+        self, flt: MetaFilter, project_id: str, *, include_triggers: bool = False
+    ) -> dict[str, Any]:
+        ds = self._load_filtered_dataset(
+            flt,
+            project_id,
+            include_plays=False,
+            include_artifacts=True,
+            include_artifact_triggers=include_triggers,
+        )
+        games = ds["games"]
+        cards_by_gp = ds["cards_by_gp"]
+        artifacts_by_gp = ds["artifacts_by_gp"]
+        art_trigger_agg = ds["art_trigger_agg"]
+        id_to_key = ds["id_to_key"]
+        card_catalog = ds["catalog"]
+        art_id_to_key = ds["art_id_to_key"]
+        art_catalog = ds["artifact_catalog"]
+        selected_persp = ds["selected_perspective"]
+
+        art_games = [
+            g for g in games if any(artifacts_by_gp.get(p[0]) for p in g[5])
+        ]
+        total_games = len(art_games)
+        art_pg_list = [
+            p for g in art_games for p in g[5] if artifacts_by_gp.get(p[0])
+        ]
+        total_pg = len(art_pg_list)
+
+        if total_games == 0 or total_pg == 0:
+            return {
+                "project": flt.project,
+                "project_id": project_id,
+                "kpis": {
+                    "games": 0,
+                    "player_games": 0,
+                    "artifacts": 0,
+                    "loadouts": 0,
+                    "avg_rounds": 0.0,
+                    "avg_unlocked_per_game": 0.0,
+                    "l2_unlock_rate": None,
+                    "l3_unlock_rate": None,
+                    "p1_win_rate": None,
+                    "base_win_rate": 0.5,
+                    "critic_coverage_pct": 0.0,
+                    "critic_perspective": selected_persp,
+                    "available_perspectives": ds["perspectives"],
+                },
+                "artifacts": [],
+                "loadouts": [],
+                "loadout_matchups": [],
+                "synergies": {
+                    "card_artifact": [],
+                    "card_artifact_anti": [],
+                    "artifact_pair": [],
+                    "artifact_pair_anti": [],
+                    "artifact_counters": [],
+                },
+                "_internal": None,
+            }
+
+        p1_scores = [
+            g[5][0][8]
+            for g in art_games
+            if g[5] and g[5][0][1] == 0 and artifacts_by_gp.get(g[5][0][0])
+        ]
+        p1_wr = _safe_div(sum(p1_scores), len(p1_scores))
+        avg_rounds = sum(g[2] for g in art_games) / total_games
+        base_wr = sum(p[8] for p in art_pg_list) / total_pg
+
+        # Per-artifact accumulators
+        stats: dict[int, dict[str, Any]] = {}
+
+        def _art_acc(aid: int, level_obs: int) -> dict[str, Any]:
+            st = stats.get(aid)
+            if st is None:
+                st = {
+                    "level_obs": level_obs,
+                    "equipped_games": 0,
+                    "equipped_wins": 0.0,
+                    "unlocked_games": 0,
+                    "unlocked_wins": 0.0,
+                    "locked_games": 0,
+                    "locked_wins": 0.0,
+                    # Mirror-excluded accumulators
+                    "nm_eq_games": 0,
+                    "nm_eq_wins": 0.0,
+                    "nm_un_games": 0,
+                    "nm_un_wins": 0.0,
+                    "nm_lk_games": 0,
+                    "nm_lk_wins": 0.0,
+                    # Unlock timing & survival samples: (game_rounds, unlocked_bool, score, nm_ok)
+                    "unlock_rounds": [],
+                    "survival_obs": [],
+                    # Unlock round curve: round_bucket -> [unlocks, wins, wpa_sum, wpa_cnt]
+                    "unlock_curve": defaultdict(lambda: [0, 0.0, 0.0, 0]),
+                    # Failed unlock progress diagnostics
+                    "locked_progress_sum": 0,
+                    "locked_progress_cnt": 0,
+                    "locked_progress_pct_sum": 0.0,
+                    "locked_progress_pct_cnt": 0,
+                    "near_miss_games": 0,
+                    # Prerequisite bottleneck (e.g. L3 requiring L2)
+                    "prereq_met_games": 0,
+                    "prereq_met_unlocked": 0,
+                    "prereq_blocked_games": 0,
+                    "rounds_after_prereq_sum": 0,
+                    "rounds_after_prereq_cnt": 0,
+                    # Triggers
+                    "triggers_all_sum": 0,
+                    "triggers_unlocked_sum": 0,
+                    "triggered_games": 0,
+                    "triggered_wins": 0.0,
+                    "untriggered_games": 0,
+                    "untriggered_wins": 0.0,
+                    # Critic WPA
+                    "critic_unlock_sum": 0.0,
+                    "critic_unlock_cnt": 0,
+                    "critic_trig_sum": 0.0,
+                    "critic_trig_cnt": 0,
+                    "critic_trig_games": 0,
+                    # Seat split
+                    "p1_games": 0,
+                    "p1_wins": 0.0,
+                    "p1_unlocked": 0,
+                    "p2_games": 0,
+                    "p2_wins": 0.0,
+                    "p2_unlocked": 0,
+                    # Decks
+                    "decks": defaultdict(lambda: [0, 0.0, 0]),
+                }
+                stats[aid] = st
+            return st
+
+        # Loadout accumulators
+        loadout_stats: dict[str, dict[str, Any]] = {}
+        loadout_matchup_acc: dict[tuple[str, str], list[float]] = {}
+
+        critic_games_count = 0
+        total_unlocked_sum = 0
+        global_l2_eq = 0
+        global_l2_un = 0
+        global_l3_eq = 0
+        global_l3_un = 0
+
+        exclude_mirrors = flt.exclude_mirrors
+        empty_set: set[int] = set()
+
+        for g in art_games:
+            rounds_v = g[2]
+            persp = g[3]
+            use_critic = (
+                selected_persp is None
+                or persp is None
+                or str(persp) == selected_persp
+            )
+            game_has_critic = False
+            players = g[5]
+
+            if exclude_mirrors and len(players) == 2:
+                a0_map = {ga[0]: ga for ga in artifacts_by_gp.get(players[0][0], ())}
+                a1_list = artifacts_by_gp.get(players[1][0], ())
+                both_eq: set[int] = set()
+                both_un: set[int] = set()
+                for ga1 in a1_list:
+                    aid = ga1[0]
+                    ga0 = a0_map.get(aid)
+                    if ga0 is not None:
+                        both_eq.add(aid)
+                        if ga0[3] and ga1[3]:
+                            both_un.add(aid)
+            else:
+                both_eq = empty_set
+                both_un = empty_set
+
+            player_loadout_keys: list[tuple[str, float]] = []
+
+            for p in players:
+                gp_id = p[0]
+                seat = p[1]
+                deck_label = str(p[6] or p[7] or "Unnamed")
+                sc = p[8]
+                alist = artifacts_by_gp.get(gp_id)
+                if not alist:
+                    continue
+
+                # Determine unlocked levels & unlock rounds within this player-game for prerequisite tracking
+                unlocked_levels: set[int] = set()
+                level_unlock_round: dict[int, int] = {}
+                sorted_arts = sorted(
+                    alist,
+                    key=lambda ga: (
+                        int(art_catalog.get(ga[0], {}).get("level") or ga[2] or 1),
+                        int(ga[1]),
+                        art_id_to_key.get(ga[0], str(ga[0])),
+                    ),
+                )
+                for ga in sorted_arts:
+                    aid = ga[0]
+                    cat = art_catalog.get(aid)
+                    eff_lvl = int(cat["level"]) if (cat and cat.get("level") is not None) else int(ga[2] or 1)
+                    if ga[3]:
+                        unlocked_levels.add(eff_lvl)
+                        if ga[4] is not None and int(ga[4]) > 0:
+                            level_unlock_round[eff_lvl] = int(ga[4])
+
+                pg_unlocked_cnt = 0
+                pg_l2_eq = 0
+                pg_l2_un = 0
+                pg_l3_eq = 0
+                pg_l3_un = 0
+                pg_l2_ur: int | None = None
+                pg_l3_ur: int | None = None
+
+                for ga in sorted_arts:
+                    (
+                        aid,
+                        _slot,
+                        lvl_raw,
+                        un_flag,
+                        u_round,
+                        u_turn,
+                        final_prog,
+                        u_target,
+                        trig_cnt,
+                        u_wp_b,
+                        u_wp_a,
+                        trig_wpa_s,
+                        trig_wpa_c,
+                    ) = ga
+                    cat = art_catalog.get(aid)
+                    eff_lvl = int(cat["level"]) if (cat and cat.get("level") is not None) else int(lvl_raw or 1)
+                    st = _art_acc(aid, eff_lvl)
+
+                    is_un = bool(un_flag)
+                    st["equipped_games"] += 1
+                    st["equipped_wins"] += sc
+                    if not exclude_mirrors or aid not in both_eq:
+                        st["nm_eq_games"] += 1
+                        st["nm_eq_wins"] += sc
+
+                    d_rec = st["decks"][deck_label]
+                    d_rec[0] += 1
+                    d_rec[1] += sc
+                    if is_un:
+                        d_rec[2] += 1
+
+                    if seat == 0:
+                        st["p1_games"] += 1
+                        st["p1_wins"] += sc
+                        if is_un:
+                            st["p1_unlocked"] += 1
+                    elif seat == 1:
+                        st["p2_games"] += 1
+                        st["p2_wins"] += sc
+                        if is_un:
+                            st["p2_unlocked"] += 1
+
+                    if eff_lvl == 2:
+                        global_l2_eq += 1
+                        pg_l2_eq += 1
+                        if is_un:
+                            global_l2_un += 1
+                            pg_l2_un += 1
+                            if u_round is not None and int(u_round) > 0:
+                                pg_l2_ur = int(u_round)
+                    elif eff_lvl == 3:
+                        global_l3_eq += 1
+                        pg_l3_eq += 1
+                        if is_un:
+                            global_l3_un += 1
+                            pg_l3_un += 1
+                            if u_round is not None and int(u_round) > 0:
+                                pg_l3_ur = int(u_round)
+
+                    u_wpa_val: float | None = None
+                    if use_critic and u_wp_b is not None and u_wp_a is not None:
+                        u_wpa_val = float(u_wp_a) - float(u_wp_b)
+                        st["critic_unlock_sum"] += u_wpa_val
+                        st["critic_unlock_cnt"] += 1
+                        game_has_critic = True
+
+                    nm_un_ok = (not exclude_mirrors) or (aid not in both_un)
+                    nm_eq_ok = (not exclude_mirrors) or (aid not in both_eq)
+                    st["survival_obs"].append(
+                        (rounds_v, is_un, sc, nm_un_ok if is_un else nm_eq_ok)
+                    )
+
+                    # Prerequisite tracking for L2/L3
+                    prereqs = (
+                        cat.get("prerequisites")
+                        if (cat and cat.get("prerequisites"))
+                        else ([1, 2] if eff_lvl == 3 else ([1] if eff_lvl == 2 else []))
+                    )
+                    non_trivial_prereqs = [pl for pl in prereqs if pl > 1]
+                    if non_trivial_prereqs:
+                        prereq_ok = all(pl in unlocked_levels for pl in non_trivial_prereqs)
+                        if prereq_ok:
+                            st["prereq_met_games"] += 1
+                            if is_un:
+                                st["prereq_met_unlocked"] += 1
+                                req_lvl = max(non_trivial_prereqs)
+                                req_ur = level_unlock_round.get(req_lvl)
+                                if (
+                                    req_ur is not None
+                                    and u_round is not None
+                                    and int(u_round) >= req_ur
+                                ):
+                                    st["rounds_after_prereq_sum"] += int(u_round) - req_ur
+                                    st["rounds_after_prereq_cnt"] += 1
+                        elif not is_un:
+                            st["prereq_blocked_games"] += 1
+
+                    if is_un:
+                        pg_unlocked_cnt += 1
+                        st["unlocked_games"] += 1
+                        st["unlocked_wins"] += sc
+                        if nm_un_ok:
+                            st["nm_un_games"] += 1
+                            st["nm_un_wins"] += sc
+                        eff_ur = u_round if (u_round is not None and int(u_round) > 0) else (
+                            u_turn if (u_turn is not None and int(u_turn) > 0) else None
+                        )
+                        if eff_ur is not None:
+                            st["unlock_rounds"].append(int(eff_ur))
+                            rb_k = min(13, max(1, int(eff_ur)))
+                            rb = st["unlock_curve"][rb_k]
+                            rb[0] += 1
+                            rb[1] += sc
+                            if u_wpa_val is not None:
+                                rb[2] += u_wpa_val
+                                rb[3] += 1
+                    else:
+                        st["locked_games"] += 1
+                        st["locked_wins"] += sc
+                        if nm_eq_ok:
+                            st["nm_lk_games"] += 1
+                            st["nm_lk_wins"] += sc
+                        eff_target = int(u_target or 0)
+                        if eff_target <= 0 and cat and cat.get("unlock_amount"):
+                            eff_target = int(cat["unlock_amount"])
+                        prog_i = max(0, int(final_prog or 0))
+                        st["locked_progress_sum"] += prog_i
+                        st["locked_progress_cnt"] += 1
+                        if eff_target > 0:
+                            ratio = min(1.0, prog_i / eff_target)
+                            st["locked_progress_pct_sum"] += ratio
+                            st["locked_progress_pct_cnt"] += 1
+                            if ratio >= 0.5:
+                                st["near_miss_games"] += 1
+
+                    tc_i = max(0, int(trig_cnt or 0))
+                    st["triggers_all_sum"] += tc_i
+                    if is_un:
+                        st["triggers_unlocked_sum"] += tc_i
+                    if tc_i > 0:
+                        st["triggered_games"] += 1
+                        st["triggered_wins"] += sc
+                    else:
+                        st["untriggered_games"] += 1
+                        st["untriggered_wins"] += sc
+
+                    if use_critic and trig_wpa_c and int(trig_wpa_c) > 0 and trig_wpa_s is not None:
+                        st["critic_trig_sum"] += float(trig_wpa_s)
+                        st["critic_trig_cnt"] += int(trig_wpa_c)
+                        st["critic_trig_games"] += 1
+                        game_has_critic = True
+
+                total_unlocked_sum += pg_unlocked_cnt
+
+                # Loadout signature
+                l_keys = [art_id_to_key.get(ga[0], str(ga[0])) for ga in sorted_arts]
+                l_key = "|".join(l_keys)
+                l_st = loadout_stats.get(l_key)
+                if l_st is None:
+                    l_items = []
+                    for ga in sorted_arts:
+                        aid = ga[0]
+                        ak = art_id_to_key.get(aid, str(aid))
+                        cat = art_catalog.get(aid)
+                        l_items.append(
+                            {
+                                "artifact_key": ak,
+                                "display_name": cat["display_name"] if cat else ak,
+                                "level": int(cat["level"]) if (cat and cat.get("level") is not None) else int(ga[2] or 1),
+                                "domain": cat.get("domain") if cat else None,
+                            }
+                        )
+                    l_st = {
+                        "loadout_key": l_key,
+                        "artifacts": l_items,
+                        "games": 0,
+                        "wins": 0.0,
+                        "unlocked_sum": 0,
+                        "l2_eq": 0,
+                        "l2_un": 0,
+                        "l3_eq": 0,
+                        "l3_un": 0,
+                        "l3_given_l2_eq": 0,
+                        "l3_given_l2_un": 0,
+                        "l2_ur_sum": 0,
+                        "l2_ur_cnt": 0,
+                        "l3_ur_sum": 0,
+                        "l3_ur_cnt": 0,
+                        "p1_games": 0,
+                        "p1_wins": 0.0,
+                        "p2_games": 0,
+                        "p2_wins": 0.0,
+                        "decks": defaultdict(lambda: [0, 0.0]),
+                    }
+                    loadout_stats[l_key] = l_st
+                l_st["games"] += 1
+                l_st["wins"] += sc
+                l_st["unlocked_sum"] += pg_unlocked_cnt
+                l_st["l2_eq"] += pg_l2_eq
+                l_st["l2_un"] += pg_l2_un
+                l_st["l3_eq"] += pg_l3_eq
+                l_st["l3_un"] += pg_l3_un
+                if pg_l2_un > 0 and pg_l3_eq > 0:
+                    l_st["l3_given_l2_eq"] += pg_l3_eq
+                    l_st["l3_given_l2_un"] += pg_l3_un
+                if pg_l2_ur is not None:
+                    l_st["l2_ur_sum"] += pg_l2_ur
+                    l_st["l2_ur_cnt"] += 1
+                if pg_l3_ur is not None:
+                    l_st["l3_ur_sum"] += pg_l3_ur
+                    l_st["l3_ur_cnt"] += 1
+                if seat == 0:
+                    l_st["p1_games"] += 1
+                    l_st["p1_wins"] += sc
+                elif seat == 1:
+                    l_st["p2_games"] += 1
+                    l_st["p2_wins"] += sc
+                ld_rec = l_st["decks"][deck_label]
+                ld_rec[0] += 1
+                ld_rec[1] += sc
+                player_loadout_keys.append((l_key, sc))
+
+            if len(players) == 2 and len(player_loadout_keys) == 2:
+                la, sa = player_loadout_keys[0]
+                lb, sb = player_loadout_keys[1]
+                for pair_k, score_v in (((la, lb), sa), ((lb, la), sb)):
+                    m_rec = loadout_matchup_acc.get(pair_k)
+                    if m_rec is None:
+                        loadout_matchup_acc[pair_k] = [1.0, score_v]
+                    else:
+                        m_rec[0] += 1.0
+                        m_rec[1] += score_v
+
+            if game_has_critic:
+                critic_games_count += 1
+
+        all_art_ids = sorted(stats.keys())
+        unlockable_art_ids = [
+            aid
+            for aid in all_art_ids
+            if stats[aid]["unlocked_games"] > 0 and stats[aid]["locked_games"] > 0
+        ]
+        all_card_ids = sorted(
+            {
+                gc[0]
+                for g in art_games
+                for p in g[5]
+                for gc in cards_by_gp.get(p[0], ())
+                if gc[5] > 0
+            }
+        )
+
+        _, art_equip_impact, art_unlock_impact = self._compute_ridge_impact_joint(
+            art_games,
+            cards_by_gp,
+            all_card_ids,
+            artifacts_by_gp,
+            all_art_ids,
+            unlockable_art_ids,
+        )
+
+        # Base WRs for synergy calculations
+        card_wr_acc: dict[int, list[float]] = {}
+        for g in art_games:
+            for p in g[5]:
+                sc = p[8]
+                for gc in cards_by_gp.get(p[0], ()):
+                    if gc[5] > 0:
+                        rec = card_wr_acc.get(gc[0])
+                        if rec is None:
+                            card_wr_acc[gc[0]] = [1.0, sc]
+                        else:
+                            rec[0] += 1.0
+                            rec[1] += sc
+        card_base_wr = {
+            cid: (rec[1] / rec[0]) if rec[0] > 0 else base_wr
+            for cid, rec in card_wr_acc.items()
+        }
+        art_base_wr = {
+            aid: (_safe_div(st["equipped_wins"], st["equipped_games"]) or base_wr)
+            for aid, st in stats.items()
+        }
+        art_unlock_rate_map = {
+            aid: (_safe_div(st["unlocked_games"], st["equipped_games"]) or 0.0)
+            for aid, st in stats.items()
+        }
+        art_avg_ur_map = {
+            aid: (
+                sum(st["unlock_rounds"]) / len(st["unlock_rounds"])
+                if st["unlock_rounds"]
+                else None
+            )
+            for aid, st in stats.items()
+        }
+
+        eff_min_pair = (
+            flt.min_pair_games
+            if flt.min_pair_games is not None
+            else max(3, min(15, total_pg // 50))
+        )
+
+        card_art_syns = self._compute_card_artifact_synergies(
+            art_games,
+            cards_by_gp,
+            artifacts_by_gp,
+            card_base_wr,
+            art_base_wr,
+            art_unlock_rate_map,
+            art_avg_ur_map,
+            base_wr,
+            eff_min_pair,
+        )
+        art_pair_metrics = self._compute_artifact_pair_metrics(
+            art_games, artifacts_by_gp, art_base_wr, base_wr, eff_min_pair
+        )
+
+        # Per-artifact synergy lookup
+        art_synergies: dict[int, dict[str, list[dict[str, Any]]]] = {
+            aid: {"cards": [], "artifacts": [], "counters": []}
+            for aid in all_art_ids
+        }
+        for (cid, aid), m in card_art_syns.items():
+            if aid in art_synergies:
+                ckey = id_to_key.get(cid, str(cid))
+                ccat = card_catalog.get(cid)
+                art_synergies[aid]["cards"].append(
+                    {
+                        "card_key": ckey,
+                        "display_name": ccat["display_name"] if ccat else ckey,
+                        "card_id": cid,
+                        **m,
+                    }
+                )
+        for (a, b), m in art_pair_metrics["pairs"].items():
+            ka = art_id_to_key.get(a, str(a))
+            kb = art_id_to_key.get(b, str(b))
+            ca = art_catalog.get(a)
+            cb = art_catalog.get(b)
+            if a in art_synergies:
+                art_synergies[a]["artifacts"].append(
+                    {
+                        "partner": kb,
+                        "display_name": cb["display_name"] if cb else kb,
+                        "partner_id": b,
+                        **m,
+                    }
+                )
+            if b in art_synergies:
+                art_synergies[b]["artifacts"].append(
+                    {
+                        "partner": ka,
+                        "display_name": ca["display_name"] if ca else ka,
+                        "partner_id": a,
+                        **m,
+                    }
+                )
+        for (a, b), m in art_pair_metrics["counters"].items():
+            if a in art_synergies:
+                kb = art_id_to_key.get(b, str(b))
+                cb = art_catalog.get(b)
+                art_synergies[a]["counters"].append(
+                    {
+                        "opponent": kb,
+                        "display_name": cb["display_name"] if cb else kb,
+                        "opponent_id": b,
+                        **m,
+                    }
+                )
+
+        artifacts_out: list[dict[str, Any]] = []
+        for aid in all_art_ids:
+            st = stats[aid]
+            akey = art_id_to_key.get(aid, str(aid))
+            cat = art_catalog.get(aid)
+            eff_lvl = int(cat["level"]) if (cat and cat.get("level") is not None) else int(st["level_obs"])
+            if not self._artifact_matches_catalog_filter(cat, eff_lvl, flt):
+                continue
+
+            g_eq = st["equipped_games"]
+            if g_eq < flt.min_games and flt.min_games > 0:
+                continue
+
+            use_nm = bool(flt.exclude_mirrors)
+            eq_n = st["nm_eq_games"] if use_nm else st["equipped_games"]
+            eq_w = st["nm_eq_wins"] if use_nm else st["equipped_wins"]
+            un_n = st["nm_un_games"] if use_nm else st["unlocked_games"]
+            un_w = st["nm_un_wins"] if use_nm else st["unlocked_wins"]
+            lk_n = st["nm_lk_games"] if use_nm else st["locked_games"]
+            lk_w = st["nm_lk_wins"] if use_nm else st["locked_wins"]
+
+            equipped_wr = _safe_div(eq_w, eq_n)
+            unlocked_wr = _safe_div(un_w, un_n)
+            locked_wr = _safe_div(lk_w, lk_n)
+            eq_ci_low, eq_ci_high = _wilson_ci(eq_w, eq_n)
+            un_ci_low, un_ci_high = _wilson_ci(un_w, un_n)
+
+            unlock_rate = _safe_div(st["unlocked_games"], g_eq) or 0.0
+
+            # Empirical Unlock WPA (L2/L3)
+            unlock_wpa_raw = (
+                (unlocked_wr - locked_wr)
+                if (unlocked_wr is not None and locked_wr is not None)
+                else None
+            )
+            n_eff_un = min(un_n, lk_n)
+            unlock_wpa = (
+                (n_eff_un / (n_eff_un + _WPA_SHRINK_K)) * unlock_wpa_raw
+                if unlock_wpa_raw is not None
+                else None
+            )
+
+            # Unlock round stats
+            ur_sorted = sorted(st["unlock_rounds"])
+            avg_unlock_round = (sum(ur_sorted) / len(ur_sorted)) if ur_sorted else None
+            median_unlock_round: float | None = None
+            if ur_sorted:
+                mid = len(ur_sorted) // 2
+                median_unlock_round = (
+                    float(ur_sorted[mid])
+                    if len(ur_sorted) % 2 == 1
+                    else 0.5 * (ur_sorted[mid - 1] + ur_sorted[mid])
+                )
+
+            # Survival-Adjusted Unlock WPA: compare only games reaching >= median_unlock_round
+            surv_un_n = 0
+            surv_un_w = 0.0
+            surv_lk_n = 0
+            surv_lk_w = 0.0
+            if median_unlock_round is not None and median_unlock_round > 0 and lk_n > 0:
+                cutoff = int(math.floor(median_unlock_round))
+                for g_rounds, is_un_obs, sc_obs, nm_ok in st["survival_obs"]:
+                    if g_rounds < cutoff:
+                        continue
+                    if use_nm and not nm_ok:
+                        continue
+                    if is_un_obs:
+                        surv_un_n += 1
+                        surv_un_w += sc_obs
+                    else:
+                        surv_lk_n += 1
+                        surv_lk_w += sc_obs
+            surv_un_wr = _safe_div(surv_un_w, surv_un_n)
+            surv_lk_wr = _safe_div(surv_lk_w, surv_lk_n)
+            surv_wpa_raw = (
+                (surv_un_wr - surv_lk_wr)
+                if (surv_un_wr is not None and surv_lk_wr is not None)
+                else None
+            )
+            n_eff_surv = min(surv_un_n, surv_lk_n)
+            survival_unlock_wpa = (
+                (n_eff_surv / (n_eff_surv + _WPA_SHRINK_K)) * surv_wpa_raw
+                if surv_wpa_raw is not None
+                else None
+            )
+
+            # Critic WPA
+            critic_unlock_wpa = _safe_div(st["critic_unlock_sum"], st["critic_unlock_cnt"])
+            critic_trigger_wpa = _safe_div(st["critic_trig_sum"], st["critic_trig_cnt"])
+            critic_trigger_wpa_per_game = _safe_div(st["critic_trig_sum"], st["critic_trig_games"])
+
+            # Ridge Impacts & Meta WAR
+            pick_rate = g_eq / total_pg
+            iso_impact = art_equip_impact.get(aid)
+            un_impact = art_unlock_impact.get(aid)
+            meta_war = iso_impact * pick_rate * 100.0 if iso_impact is not None else None
+
+            # Trigger metrics
+            avg_triggers_all = st["triggers_all_sum"] / g_eq if g_eq > 0 else 0.0
+            avg_triggers_unlocked = _safe_div(st["triggers_unlocked_sum"], st["unlocked_games"])
+            trigger_rate = st["triggered_games"] / g_eq if g_eq > 0 else 0.0
+            triggered_wr = _safe_div(st["triggered_wins"], st["triggered_games"])
+            untriggered_wr = _safe_div(st["untriggered_wins"], st["untriggered_games"])
+            trig_lift_raw = (
+                (triggered_wr - untriggered_wr)
+                if (triggered_wr is not None and untriggered_wr is not None)
+                else None
+            )
+            n_eff_tr = min(st["triggered_games"], st["untriggered_games"])
+            trigger_lift = (
+                (n_eff_tr / (n_eff_tr + _WPA_SHRINK_K)) * trig_lift_raw
+                if trig_lift_raw is not None
+                else None
+            )
+
+            # Failed unlock progress & prerequisite bottleneck
+            avg_prog_locked = _safe_div(st["locked_progress_sum"], st["locked_progress_cnt"])
+            avg_prog_pct_locked = _safe_div(
+                st["locked_progress_pct_sum"], st["locked_progress_pct_cnt"]
+            )
+            near_miss_rate = _safe_div(st["near_miss_games"], st["locked_progress_pct_cnt"])
+            prereq_blocked_rate = _safe_div(st["prereq_blocked_games"], st["locked_games"])
+            unlock_rate_given_prereq = _safe_div(
+                st["prereq_met_unlocked"], st["prereq_met_games"]
+            )
+            avg_rounds_after_prereq = _safe_div(
+                st["rounds_after_prereq_sum"], st["rounds_after_prereq_cnt"]
+            )
+
+            # Top synergies summary
+            c_syns = sorted(art_synergies[aid]["cards"], key=lambda x: x["lift"], reverse=True)
+            a_syns = sorted(art_synergies[aid]["artifacts"], key=lambda x: x["lift"], reverse=True)
+            top_card_syn = (
+                {
+                    "card_key": c_syns[0]["card_key"],
+                    "display_name": c_syns[0]["display_name"],
+                    "lift": c_syns[0]["lift"],
+                    "games": c_syns[0]["games"],
+                }
+                if c_syns and c_syns[0]["lift"] > 0
+                else None
+            )
+            top_art_syn = (
+                {
+                    "partner": a_syns[0]["partner"],
+                    "display_name": a_syns[0]["display_name"],
+                    "lift": a_syns[0]["lift"],
+                    "games": a_syns[0]["games"],
+                }
+                if a_syns and a_syns[0]["lift"] > 0
+                else None
+            )
+            enablers = sorted(
+                [c for c in art_synergies[aid]["cards"] if c.get("unlock_rate_lift") is not None],
+                key=lambda x: float(x["unlock_rate_lift"]),
+                reverse=True,
+            )
+            top_enabler = (
+                {
+                    "card_key": enablers[0]["card_key"],
+                    "display_name": enablers[0]["display_name"],
+                    "unlock_rate_lift": enablers[0]["unlock_rate_lift"],
+                    "games": enablers[0]["games"],
+                }
+                if enablers and float(enablers[0]["unlock_rate_lift"]) > 0
+                else None
+            )
+
+            p1_wr_a = _safe_div(st["p1_wins"], st["p1_games"])
+            p2_wr_a = _safe_div(st["p2_wins"], st["p2_games"])
+            seat_delta = (
+                (p1_wr_a - p2_wr_a) if (p1_wr_a is not None and p2_wr_a is not None) else None
+            )
+
+            artifacts_out.append(
+                {
+                    "artifact_id": aid,
+                    "artifact_key": akey,
+                    "display_name": cat["display_name"] if cat else akey,
+                    "level": eff_lvl,
+                    "domain": cat.get("domain") if cat else None,
+                    "catalog": cat,
+                    "games_equipped": g_eq,
+                    "games_unlocked": st["unlocked_games"],
+                    "games_locked": st["locked_games"],
+                    "pick_rate": pick_rate,
+                    "unlock_rate": unlock_rate,
+                    "equipped_wr": equipped_wr,
+                    "equipped_ci_low": eq_ci_low,
+                    "equipped_ci_high": eq_ci_high,
+                    "unlocked_wr": unlocked_wr,
+                    "unlocked_ci_low": un_ci_low,
+                    "unlocked_ci_high": un_ci_high,
+                    "locked_wr": locked_wr,
+                    "unlock_wpa": unlock_wpa,
+                    "unlock_wpa_raw": unlock_wpa_raw,
+                    "survival_unlock_wpa": survival_unlock_wpa,
+                    "survival_unlock_wpa_raw": surv_wpa_raw,
+                    "survival_eligible_games": surv_un_n + surv_lk_n,
+                    "survival_unlocked_games": surv_un_n,
+                    "survival_locked_games": surv_lk_n,
+                    "critic_unlock_wpa": critic_unlock_wpa,
+                    "critic_unlock_samples": st["critic_unlock_cnt"],
+                    "critic_trigger_wpa": critic_trigger_wpa,
+                    "critic_trigger_wpa_per_game": critic_trigger_wpa_per_game,
+                    "critic_trigger_samples": st["critic_trig_cnt"],
+                    "isolated_impact": iso_impact,
+                    "unlock_impact": un_impact,
+                    "meta_war": meta_war,
+                    "avg_unlock_round": avg_unlock_round,
+                    "median_unlock_round": median_unlock_round,
+                    "avg_triggers": avg_triggers_all,
+                    "avg_triggers_when_unlocked": avg_triggers_unlocked,
+                    "trigger_rate": trigger_rate,
+                    "triggered_wr": triggered_wr,
+                    "untriggered_wr": untriggered_wr,
+                    "trigger_lift": trigger_lift,
+                    "avg_progress_when_locked": avg_prog_locked,
+                    "avg_progress_pct_when_locked": avg_prog_pct_locked,
+                    "near_miss_rate": near_miss_rate,
+                    "prereq_blocked_games": st["prereq_blocked_games"],
+                    "prereq_blocked_rate": prereq_blocked_rate,
+                    "prereq_met_games": st["prereq_met_games"],
+                    "unlock_rate_given_prereq": unlock_rate_given_prereq,
+                    "avg_rounds_after_prereq": avg_rounds_after_prereq,
+                    "top_card_synergy": top_card_syn,
+                    "top_artifact_synergy": top_art_syn,
+                    "top_unlock_enabler": top_enabler,
+                    "p1_wr": p1_wr_a,
+                    "p2_wr": p2_wr_a,
+                    "p1_unlock_rate": _safe_div(st["p1_unlocked"], st["p1_games"]),
+                    "p2_unlock_rate": _safe_div(st["p2_unlocked"], st["p2_games"]),
+                    "seat_delta": seat_delta,
+                }
+            )
+
+        artifacts_out.sort(
+            key=lambda a: (
+                -(a["meta_war"] if a["meta_war"] is not None else -1e9),
+                -a["pick_rate"],
+                a["level"],
+                a["artifact_key"],
+            )
+        )
+
+        # Build Loadouts list
+        loadouts_out: list[dict[str, Any]] = []
+        for l_key, lst in loadout_stats.items():
+            lg = lst["games"]
+            if lg < flt.min_games and flt.min_games > 0:
+                continue
+            wr = _safe_div(lst["wins"], lg)
+            ci_l, ci_h = _wilson_ci(lst["wins"], lg)
+            p1_w = _safe_div(lst["p1_wins"], lst["p1_games"])
+            p2_w = _safe_div(lst["p2_wins"], lst["p2_games"])
+            top_d = [
+                {
+                    "deck_name": dn,
+                    "games": dg,
+                    "share": dg / lg if lg > 0 else 0.0,
+                    "win_rate": _safe_div(dw, dg),
+                }
+                for dn, (dg, dw) in sorted(lst["decks"].items(), key=lambda kv: -kv[1][0])[:5]
+            ]
+            loadouts_out.append(
+                {
+                    "loadout_key": l_key,
+                    "artifacts": lst["artifacts"],
+                    "games": lg,
+                    "pick_rate": lg / total_pg,
+                    "win_rate": wr,
+                    "ci_low": ci_l,
+                    "ci_high": ci_h,
+                    "avg_unlocked": lst["unlocked_sum"] / lg if lg > 0 else 0.0,
+                    "l2_unlock_rate": _safe_div(lst["l2_un"], lst["l2_eq"]),
+                    "l3_unlock_rate": _safe_div(lst["l3_un"], lst["l3_eq"]),
+                    "l3_given_l2_rate": _safe_div(lst["l3_given_l2_un"], lst["l3_given_l2_eq"]),
+                    "avg_l2_unlock_round": _safe_div(lst["l2_ur_sum"], lst["l2_ur_cnt"]),
+                    "avg_l3_unlock_round": _safe_div(lst["l3_ur_sum"], lst["l3_ur_cnt"]),
+                    "p1_wr": p1_w,
+                    "p2_wr": p2_w,
+                    "seat_delta": (p1_w - p2_w) if (p1_w is not None and p2_w is not None) else None,
+                    "top_decks": top_d,
+                }
+            )
+        loadouts_out.sort(key=lambda x: (-x["games"], -(x["win_rate"] or 0.0)))
+
+        valid_loadout_keys = {lo["loadout_key"] for lo in loadouts_out}
+        loadout_matchups = [
+            {
+                "loadout_a": la,
+                "loadout_b": lb,
+                "games": int(round(n_f)),
+                "wins": w_f,
+                "win_rate": w_f / n_f if n_f > 0 else None,
+            }
+            for (la, lb), (n_f, w_f) in loadout_matchup_acc.items()
+            if la in valid_loadout_keys and lb in valid_loadout_keys and n_f >= 1
+        ]
+        loadout_matchups.sort(key=lambda x: (-x["games"], x["loadout_a"], x["loadout_b"]))
+
+        # Global artifact synergies
+        ca_global = [
+            {
+                "card_key": id_to_key.get(cid, str(cid)),
+                "card_display_name": (
+                    card_catalog[cid]["display_name"]
+                    if cid in card_catalog
+                    else id_to_key.get(cid, str(cid))
+                ),
+                "artifact_key": art_id_to_key.get(aid, str(aid)),
+                "artifact_display_name": (
+                    art_catalog[aid]["display_name"]
+                    if aid in art_catalog
+                    else art_id_to_key.get(aid, str(aid))
+                ),
+                **m,
+            }
+            for (cid, aid), m in card_art_syns.items()
+        ]
+        ap_global = [
+            {
+                "artifact_a": art_id_to_key.get(a, str(a)),
+                "artifact_a_name": (
+                    art_catalog[a]["display_name"]
+                    if a in art_catalog
+                    else art_id_to_key.get(a, str(a))
+                ),
+                "artifact_b": art_id_to_key.get(b, str(b)),
+                "artifact_b_name": (
+                    art_catalog[b]["display_name"]
+                    if b in art_catalog
+                    else art_id_to_key.get(b, str(b))
+                ),
+                **m,
+            }
+            for (a, b), m in art_pair_metrics["pairs"].items()
+        ]
+        ac_global = [
+            {
+                "artifact": art_id_to_key.get(a, str(a)),
+                "artifact_name": (
+                    art_catalog[a]["display_name"]
+                    if a in art_catalog
+                    else art_id_to_key.get(a, str(a))
+                ),
+                "opponent": art_id_to_key.get(b, str(b)),
+                "opponent_name": (
+                    art_catalog[b]["display_name"]
+                    if b in art_catalog
+                    else art_id_to_key.get(b, str(b))
+                ),
+                **m,
+            }
+            for (a, b), m in art_pair_metrics["counters"].items()
+        ]
+
+        global_syns = {
+            "card_artifact": sorted(ca_global, key=lambda x: x["lift"], reverse=True)[:50],
+            "card_artifact_anti": sorted(ca_global, key=lambda x: x["lift"])[:50],
+            "artifact_pair": sorted(ap_global, key=lambda x: x["lift"], reverse=True)[:50],
+            "artifact_pair_anti": sorted(ap_global, key=lambda x: x["lift"])[:50],
+            "artifact_counters": sorted(ac_global, key=lambda x: x["lift"])[:50],
+            "artifact_counters_best": sorted(ac_global, key=lambda x: x["lift"], reverse=True)[:50],
+        }
+
+        return {
+            "project": flt.project,
+            "project_id": project_id,
+            "kpis": {
+                "games": total_games,
+                "player_games": total_pg,
+                "artifacts": len(artifacts_out),
+                "loadouts": len(loadouts_out),
+                "avg_rounds": avg_rounds,
+                "avg_unlocked_per_game": total_unlocked_sum / total_pg,
+                "l2_unlock_rate": _safe_div(global_l2_un, global_l2_eq),
+                "l3_unlock_rate": _safe_div(global_l3_un, global_l3_eq),
+                "p1_win_rate": p1_wr,
+                "base_win_rate": base_wr,
+                "critic_coverage_pct": (critic_games_count / total_games) * 100.0,
+                "critic_perspective": selected_persp,
+                "available_perspectives": ds["perspectives"],
+            },
+            "artifacts": artifacts_out,
+            "loadouts": loadouts_out,
+            "loadout_matchups": loadout_matchups,
+            "synergies": global_syns,
+            "_internal": {
+                "stats": stats,
+                "ds": ds,
+                "art_synergies": art_synergies,
+                "art_trigger_agg": art_trigger_agg,
+                "artifacts_by_id": {a["artifact_id"]: a for a in artifacts_out},
+            },
+        }
+
+    def get_artifacts_overview(self, flt: MetaFilter) -> dict[str, Any]:
+        project_id = self.db.resolve_project_id(flt.project)
+        wm = self.db.get_meta_watermark(project_id)
+        ck = flt.canonical_key("artifacts_overview", project_id)
+
+        def _compute() -> dict[str, Any]:
+            full = self._compute_artifacts_full_state(flt)
+            return {
+                "project": full["project"],
+                "project_id": full["project_id"],
+                "kpis": full["kpis"],
+                "artifacts": full["artifacts"],
+            }
+
+        res = self._cached_or_compute(ck, project_id, wm, _compute)
+        assert res is not None
+        return res
+
+    def get_artifact_loadouts(self, flt: MetaFilter) -> dict[str, Any]:
+        project_id = self.db.resolve_project_id(flt.project)
+        wm = self.db.get_meta_watermark(project_id)
+        ck = flt.canonical_key("artifact_loadouts", project_id)
+
+        def _compute() -> dict[str, Any]:
+            full = self._compute_artifacts_full_state(flt)
+            return {
+                "project": full["project"],
+                "project_id": full["project_id"],
+                "kpis": full["kpis"],
+                "loadouts": full["loadouts"],
+                "matchups": full["loadout_matchups"],
+            }
+
+        res = self._cached_or_compute(ck, project_id, wm, _compute)
+        assert res is not None
+        return res
+
+    def get_artifact_synergies(
+        self, flt: MetaFilter, level: str = "card_artifact", limit: int = 40
+    ) -> dict[str, Any]:
+        project_id = self.db.resolve_project_id(flt.project)
+        wm = self.db.get_meta_watermark(project_id)
+        ck = flt.canonical_key("artifact_synergies", project_id, f"{level}:{limit}")
+
+        def _compute() -> dict[str, Any]:
+            full = self._compute_artifacts_full_state(flt)
+            syn = full["synergies"]
+            if level == "artifact_pair":
+                positive = syn.get("artifact_pair", [])[:limit]
+                negative = syn.get("artifact_pair_anti", [])[:limit]
+            elif level == "artifact_counters":
+                positive = syn.get("artifact_counters_best", [])[:limit]
+                negative = syn.get("artifact_counters", [])[:limit]
+            else:
+                positive = syn.get("card_artifact", [])[:limit]
+                negative = syn.get("card_artifact_anti", [])[:limit]
+            return {
+                "project_id": full["project_id"],
+                "level": level,
+                "games": full["kpis"]["games"],
+                "positive": positive,
+                "negative": negative,
+            }
+
+        res = self._cached_or_compute(ck, project_id, wm, _compute)
+        assert res is not None
+        return res
+
+    def get_artifact_detail(self, artifact_key: str, flt: MetaFilter) -> dict[str, Any] | None:
+        project_id = self.db.resolve_project_id(flt.project)
+        if not project_id:
+            return None
+        wm = self.db.get_meta_watermark(project_id)
+        ck = flt.canonical_key("artifact_detail", project_id, artifact_key)
+
+        def _compute() -> dict[str, Any] | None:
+            eff_flt = MetaFilter(
+                **{**asdict(flt), "min_games": 0, "artifact_level": None, "domain": None}
+            )
+            full = self._compute_artifacts_full_state(eff_flt, include_triggers=True)
+            internal = full.get("_internal")
+            if not internal:
+                return None
+            ds = internal["ds"]
+            aid = ds["art_key_to_id"].get(artifact_key)
+            if aid is None or aid not in internal["stats"]:
+                return None
+
+            art_summary = internal["artifacts_by_id"].get(aid)
+            if art_summary is None:
+                return None
+            st = internal["stats"][aid]
+            syns = internal["art_synergies"][aid]
+
+            # Unlock round curve
+            tot_uc = sum(v[0] for v in st["unlock_curve"].values())
+            unlock_round_curve = []
+            for r_num in sorted(st["unlock_curve"].keys()):
+                cnt, wins, wpa_s, wpa_c = st["unlock_curve"][r_num]
+                unlock_round_curve.append(
+                    {
+                        "round": r_num,
+                        "label": "R13+" if r_num >= 13 else f"R{r_num}",
+                        "unlocks": cnt,
+                        "share": (cnt / tot_uc) if tot_uc > 0 else 0.0,
+                        "win_rate": _safe_div(wins, cnt),
+                        "critic_unlock_wpa": _safe_div(wpa_s, wpa_c),
+                    }
+                )
+
+            # Trigger round curve (if trigger events logged)
+            trig_agg = internal["art_trigger_agg"].get(aid)
+            trigger_round_curve = []
+            if trig_agg:
+                tot_tc = sum(v[0] for v in trig_agg["rounds"].values())
+                for r_num in sorted(trig_agg["rounds"].keys()):
+                    cnt, wins, wpa_s, wpa_c = trig_agg["rounds"][r_num]
+                    trigger_round_curve.append(
+                        {
+                            "round": r_num,
+                            "label": "R13+" if r_num >= 13 else f"R{r_num}",
+                            "triggers": cnt,
+                            "share": (cnt / tot_tc) if tot_tc > 0 else 0.0,
+                            "win_rate": _safe_div(wins, cnt),
+                            "critic_trigger_wpa": _safe_div(wpa_s, wpa_c),
+                        }
+                    )
+
+            # Top decks
+            top_decks = []
+            for dname, (dg, dw, du) in sorted(st["decks"].items(), key=lambda kv: -kv[1][0])[:10]:
+                top_decks.append(
+                    {
+                        "deck_name": dname,
+                        "games": dg,
+                        "share": (dg / st["equipped_games"]) if st["equipped_games"] > 0 else 0.0,
+                        "win_rate": _safe_div(dw, dg),
+                        "unlock_rate": _safe_div(du, dg),
+                    }
+                )
+
+            cards_sorted = sorted(syns["cards"], key=lambda x: x["lift"], reverse=True)
+            enablers_sorted = sorted(
+                [c for c in syns["cards"] if c.get("unlock_rate_lift") is not None],
+                key=lambda x: float(x["unlock_rate_lift"]),
+                reverse=True,
+            )
+            art_pairs_sorted = sorted(syns["artifacts"], key=lambda x: x["lift"], reverse=True)
+            counters_sorted = sorted(syns["counters"], key=lambda x: x["lift"])
+
+            # Loadouts containing this artifact
+            featured_loadouts = [
+                lo
+                for lo in full["loadouts"]
+                if any(a["artifact_key"] == artifact_key for a in lo["artifacts"])
+            ][:8]
+
+            trend = self._compute_artifact_trends_from_ds(ds, [aid], bucket="day").get(
+                artifact_key, []
+            )
+
+            return {
+                "project_id": project_id,
+                "kpis": full["kpis"],
+                "artifact": art_summary,
+                "funnel": {
+                    "equipped": st["equipped_games"],
+                    "prereq_met": st["prereq_met_games"],
+                    "unlocked": st["unlocked_games"],
+                    "triggered": st["triggered_games"],
+                    "locked": st["locked_games"],
+                    "prereq_blocked": st["prereq_blocked_games"],
+                    "equipped_wr": art_summary["equipped_wr"],
+                    "unlocked_wr": art_summary["unlocked_wr"],
+                    "triggered_wr": art_summary["triggered_wr"],
+                    "locked_wr": art_summary["locked_wr"],
+                },
+                "seat_split": {
+                    "p1_games": st["p1_games"],
+                    "p1_wr": art_summary["p1_wr"],
+                    "p1_unlock_rate": art_summary["p1_unlock_rate"],
+                    "p2_games": st["p2_games"],
+                    "p2_wr": art_summary["p2_wr"],
+                    "p2_unlock_rate": art_summary["p2_unlock_rate"],
+                    "seat_delta": art_summary["seat_delta"],
+                },
+                "unlock_round_curve": unlock_round_curve,
+                "trigger_round_curve": trigger_round_curve,
+                "card_synergies": {
+                    "positive": [c for c in cards_sorted if c["lift"] > 0][:12],
+                    "negative": [c for c in reversed(cards_sorted) if c["lift"] < 0][:8],
+                },
+                "unlock_enablers": enablers_sorted[:12],
+                "artifact_synergies": {
+                    "positive": [a for a in art_pairs_sorted if a["lift"] > 0][:10],
+                    "negative": [a for a in reversed(art_pairs_sorted) if a["lift"] < 0][:6],
+                },
+                "counters": {
+                    "worst_against": [c for c in counters_sorted if c["lift"] < 0][:8],
+                    "best_against": [c for c in reversed(counters_sorted) if c["lift"] > 0][:8],
+                },
+                "featured_loadouts": featured_loadouts,
+                "top_decks": top_decks,
+                "trend": trend,
+            }
+
+        return self._cached_or_compute(ck, project_id, wm, _compute)
+
+    def _compute_artifact_trends_from_ds(
+        self, ds: dict[str, Any], artifact_ids: list[int], bucket: str = "day"
+    ) -> dict[str, list[dict[str, Any]]]:
+        games = ds["games"]
+        artifacts_by_gp = ds.get("artifacts_by_gp") or {}
+        art_id_to_key = ds.get("art_id_to_key") or {}
+        target_set = set(artifact_ids)
+        if not target_set or not games:
+            return {}
+
+        bucket_pg: dict[int, int] = defaultdict(int)
+        # (bucket_id, aid) -> [eq_n, eq_w, un_n, un_w, lk_n, lk_w]
+        agg: dict[tuple[int, int], list[float]] = {}
+
+        for g in games:
+            db = g[4]
+            b_key = (db // 7) * 7 if bucket == "week" else db
+            for p in g[5]:
+                alist = artifacts_by_gp.get(p[0])
+                if not alist:
+                    continue
+                bucket_pg[b_key] += 1
+                sc = p[8]
+                for ga in alist:
+                    aid = ga[0]
+                    if aid not in target_set:
+                        continue
+                    rec = agg.get((b_key, aid))
+                    if rec is None:
+                        rec = [0.0] * 6
+                        agg[(b_key, aid)] = rec
+                    rec[0] += 1.0
+                    rec[1] += sc
+                    if ga[3]:
+                        rec[2] += 1.0
+                        rec[3] += sc
+                    else:
+                        rec[4] += 1.0
+                        rec[5] += sc
+
+        out: dict[str, list[dict[str, Any]]] = {
+            art_id_to_key[aid]: [] for aid in artifact_ids if aid in art_id_to_key
+        }
+        for b_key in sorted(bucket_pg.keys()):
+            tot_pg = bucket_pg[b_key]
+            ts_ms = b_key * 86_400_000
+            for aid in artifact_ids:
+                akey = art_id_to_key.get(aid)
+                if not akey:
+                    continue
+                rec = agg.get((b_key, aid))
+                if not rec:
+                    continue
+                eq_n, eq_w, un_n, un_w, lk_n, lk_w = rec
+                eq_wr = _safe_div(eq_w, int(eq_n))
+                un_wr = _safe_div(un_w, int(un_n))
+                lk_wr = _safe_div(lk_w, int(lk_n))
+                raw_wpa = (un_wr - lk_wr) if (un_wr is not None and lk_wr is not None) else None
+                n_eff = min(int(un_n), int(lk_n))
+                wpa = (
+                    (n_eff / (n_eff + _WPA_SHRINK_K)) * raw_wpa
+                    if raw_wpa is not None
+                    else None
+                )
+                out[akey].append(
+                    {
+                        "day_bucket": b_key,
+                        "ts_ms": ts_ms,
+                        "games": int(eq_n),
+                        "pick_rate": eq_n / tot_pg if tot_pg > 0 else 0.0,
+                        "unlock_rate": un_n / eq_n if eq_n > 0 else 0.0,
+                        "equipped_wr": eq_wr,
+                        "unlocked_wr": un_wr,
+                        "unlock_wpa": wpa,
+                    }
+                )
+        return out
+
+    def get_artifact_trends(
+        self,
+        flt: MetaFilter,
+        *,
+        artifacts: list[str] | None = None,
+        limit_artifacts: int = 8,
+        bucket: str = "day",
+    ) -> dict[str, Any]:
+        project_id = self.db.resolve_project_id(flt.project)
+        if not project_id:
+            return {"project_id": None, "bucket": bucket, "trends": {}}
+        wm = self.db.get_meta_watermark(project_id)
+        art_sig = ",".join(artifacts or [])
+        ck = flt.canonical_key("artifact_trends", project_id, f"{art_sig}:{limit_artifacts}:{bucket}")
+
+        def _compute() -> dict[str, Any]:
+            requested = [a for a in (artifacts or []) if a]
+            fallback_keys: list[str] | None = None
+            if not requested:
+                overview = self.get_artifacts_overview(flt)
+                fallback_keys = [a["artifact_key"] for a in overview["artifacts"][:limit_artifacts]]
+
+            with self._compute_sem:
+                ds = self._load_filtered_dataset(
+                    flt, project_id, include_plays=False, include_artifacts=True
+                )
+                selected_keys = [a for a in requested if a in ds["art_key_to_id"]]
+                if not selected_keys:
+                    if fallback_keys is None:
+                        fallback_keys = []
+                    selected_keys = [k for k in fallback_keys if k in ds["art_key_to_id"]]
+                if selected_keys:
+                    aids = [ds["art_key_to_id"][k] for k in selected_keys if k in ds["art_key_to_id"]]
+                    trends = self._compute_artifact_trends_from_ds(ds, aids, bucket=bucket)
+                    return {"project_id": project_id, "bucket": bucket, "trends": trends}
+
+            overview = self.get_artifacts_overview(flt)
+            selected_keys = [a["artifact_key"] for a in overview["artifacts"][:limit_artifacts]]
+            aids = [ds["art_key_to_id"][k] for k in selected_keys if k in ds["art_key_to_id"]]
+            trends = self._compute_artifact_trends_from_ds(ds, aids, bucket=bucket)
+            return {"project_id": project_id, "bucket": bucket, "trends": trends}
+
+        res = self._cached_or_compute(ck, project_id, wm, _compute)
+        assert res is not None
+        return res
+
+    def get_artifact_patch_diff(
+        self,
+        base_flt: MetaFilter,
+        manifest_a: str,
+        manifest_b: str,
+    ) -> dict[str, Any]:
+        project_id = self.db.resolve_project_id(base_flt.project)
+        if not project_id:
+            return {
+                "project_id": None,
+                "manifest_a": manifest_a,
+                "manifest_b": manifest_b,
+                "diffs": [],
+            }
+        wm = self.db.get_meta_watermark(project_id)
+        ck = base_flt.canonical_key("artifact_patch_diff", project_id, f"{manifest_a}->{manifest_b}")
+
+        def _compute() -> dict[str, Any]:
+            flt_a = MetaFilter(**{**asdict(base_flt), "manifest_hash": manifest_a, "min_games": 0})
+            flt_b = MetaFilter(**{**asdict(base_flt), "manifest_hash": manifest_b, "min_games": 0})
+            ov_a = self.get_artifacts_overview(flt_a)
+            ov_b = self.get_artifacts_overview(flt_b)
+
+            map_a = {a["artifact_key"]: a for a in ov_a["artifacts"]}
+            map_b = {a["artifact_key"]: a for a in ov_b["artifacts"]}
+            cat_a = {
+                v["artifact_key"]: v
+                for v in self._load_artifact_catalog_map(project_id, manifest_a).values()
+            }
+            cat_b = {
+                v["artifact_key"]: v
+                for v in self._load_artifact_catalog_map(project_id, manifest_b).values()
+            }
+
+            all_keys = sorted(
+                set(map_a.keys()) | set(map_b.keys()) | set(cat_a.keys()) | set(cat_b.keys())
+            )
+            diffs: list[dict[str, Any]] = []
+
+            def _delta(vb: float | None, va: float | None) -> float | None:
+                if vb is None or va is None:
+                    return None
+                return vb - va
+
+            for k in all_keys:
+                aa = map_a.get(k)
+                ab = map_b.get(k)
+                meta_a = cat_a.get(k)
+                meta_b = cat_b.get(k)
+
+                catalog_changes: list[dict[str, Any]] = []
+                if meta_a and meta_b:
+                    for field in (
+                        "level",
+                        "domain",
+                        "unlock_event",
+                        "unlock_amount",
+                        "unlock_scope",
+                        "unlock_text",
+                        "ability_value",
+                        "ability_value_aux",
+                        "text",
+                    ):
+                        if meta_a.get(field) != meta_b.get(field):
+                            catalog_changes.append(
+                                {"field": field, "old": meta_a.get(field), "new": meta_b.get(field)}
+                            )
+
+                pick_a = aa["pick_rate"] if aa else 0.0
+                pick_b = ab["pick_rate"] if ab else 0.0
+                diffs.append(
+                    {
+                        "artifact_key": k,
+                        "display_name": (ab or aa or {}).get("display_name")
+                        or (meta_b or meta_a or {}).get("display_name")
+                        or k,
+                        "level": (ab or aa or {}).get("level")
+                        or (meta_b or meta_a or {}).get("level"),
+                        "domain": (ab or aa or {}).get("domain")
+                        or (meta_b or meta_a or {}).get("domain"),
+                        "catalog_changes": catalog_changes,
+                        "games_a": aa["games_equipped"] if aa else 0,
+                        "games_b": ab["games_equipped"] if ab else 0,
+                        "pick_a": pick_a,
+                        "pick_b": pick_b,
+                        "delta_pick": pick_b - pick_a,
+                        "unlock_rate_a": aa["unlock_rate"] if aa else None,
+                        "unlock_rate_b": ab["unlock_rate"] if ab else None,
+                        "delta_unlock_rate": _delta(
+                            ab["unlock_rate"] if ab else None,
+                            aa["unlock_rate"] if aa else None,
+                        ),
+                        "equipped_wr_a": aa["equipped_wr"] if aa else None,
+                        "equipped_wr_b": ab["equipped_wr"] if ab else None,
+                        "delta_equipped_wr": _delta(
+                            ab["equipped_wr"] if ab else None,
+                            aa["equipped_wr"] if aa else None,
+                        ),
+                        "unlock_wpa_a": aa["unlock_wpa"] if aa else None,
+                        "unlock_wpa_b": ab["unlock_wpa"] if ab else None,
+                        "delta_unlock_wpa": _delta(
+                            ab["unlock_wpa"] if ab else None,
+                            aa["unlock_wpa"] if aa else None,
+                        ),
+                        "impact_a": aa["isolated_impact"] if aa else None,
+                        "impact_b": ab["isolated_impact"] if ab else None,
+                        "delta_impact": _delta(
+                            ab["isolated_impact"] if ab else None,
+                            aa["isolated_impact"] if aa else None,
+                        ),
+                        "meta_war_a": aa["meta_war"] if aa else None,
+                        "meta_war_b": ab["meta_war"] if ab else None,
+                        "delta_meta_war": _delta(
+                            ab["meta_war"] if ab else None,
+                            aa["meta_war"] if aa else None,
+                        ),
+                    }
+                )
+
+            diffs.sort(
+                key=lambda d: (
+                    -(abs(d["delta_impact"]) if d["delta_impact"] is not None else 0.0),
+                    -(abs(d["delta_unlock_wpa"]) if d["delta_unlock_wpa"] is not None else 0.0),
+                    -abs(d["delta_pick"]),
                 )
             )
             return {
