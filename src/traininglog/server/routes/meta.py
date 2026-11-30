@@ -250,6 +250,18 @@ async def ingest_games_batch(
     )
     if res["inserted"] > 0:
         request.app.state.event_bus.publish("meta_updated", res, run_id=eff_run_id)
+        prewarm_fn = getattr(request.app.state, "schedule_meta_prewarm", None)
+        if prewarm_fn is not None:
+            prewarm_fn(res.get("project") or project)
+    return _strict_json_response(res)
+
+
+@router.get("/progress")
+async def get_meta_progress(
+    request: Request, project: str | None = Query(None)
+) -> Response:
+    """Return live progress for any active meta analytics build without touching SQLite."""
+    res = request.app.state.meta_engine.get_progress(project=project)
     return _strict_json_response(res)
 
 

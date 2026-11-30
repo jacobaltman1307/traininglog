@@ -5,6 +5,7 @@ import {
   formatSignedPct,
   withTokenQuery,
 } from "../api.js";
+import { MetaProgressBar } from "../components/meta_progress.js";
 import { QuadrantChart } from "../components/quadrant_chart.js";
 import { UPlotChart } from "../uplot_chart.js";
 import { ArtifactsMetaPanel, LoadoutsMetaPanel } from "./meta_artifacts_panel.js";
@@ -95,6 +96,9 @@ export function MetaView({
   const [sortDir, setSortDir] = useState("desc");
 
   const [filtersMeta, setFiltersMeta] = useState(null);
+  const [filtersReady, setFiltersReady] = useState(
+    Boolean(initParams.get("source") && initParams.get("manifest_hash"))
+  );
   const [overview, setOverview] = useState({ kpis: {}, cards: [] });
   const [loading, setLoading] = useState(true);
   const [artifactCount, setArtifactCount] = useState(0);
@@ -196,6 +200,8 @@ export function MetaView({
       }
     } catch (err) {
       console.error("Failed loading meta filters:", err);
+    } finally {
+      setFiltersReady(true);
     }
   }
 
@@ -253,9 +259,10 @@ export function MetaView({
   }, [project]);
 
   useEffect(() => {
-    if (entity === "cards") loadOverview();
+    if (entity === "cards" && filtersReady) loadOverview();
   }, [
     entity,
+    filtersReady,
     project,
     source,
     manifestHash,
@@ -270,11 +277,12 @@ export function MetaView({
   ]);
 
   useEffect(() => {
-    if (entity !== "cards") return;
+    if (entity !== "cards" || !filtersReady) return;
     if (subTab === "synergies") loadSynergies();
     if (subTab === "patch_diff") loadPatchDiffAndTrends();
   }, [
     entity,
+    filtersReady,
     subTab,
     project,
     source,
@@ -654,7 +662,7 @@ export function MetaView({
           `
         : null}
 
-      ${entity === "artifacts"
+      ${entity === "artifacts" && filtersReady
         ? html`<${ArtifactsMetaPanel}
             subTab=${subTab}
             apiQueryStr=${filterQueryForExport}
@@ -678,13 +686,20 @@ export function MetaView({
           />`
         : null}
 
-      ${entity === "loadouts"
+      ${entity === "loadouts" && filtersReady
         ? html`<${LoadoutsMetaPanel}
             apiQueryStr=${filterQueryForExport}
             search=${search}
             refreshNonce=${refreshNonce}
             onOpenArtifact=${openArtifactDossier}
             onCountChange=${setLoadoutCount}
+          />`
+        : null}
+
+      ${entity !== "cards" && !filtersReady
+        ? html`<${MetaProgressBar}
+            project=${project}
+            title="Loading meta filters…"
           />`
         : null}
 
@@ -717,7 +732,15 @@ export function MetaView({
               </div>
             </div>
 
-            ${!loading && sortedCards.length === 0
+            ${loading || !filtersReady
+              ? html`<${MetaProgressBar}
+                  project=${project}
+                  title="Generating card meta analytics…"
+                  compact=${sortedCards.length > 0}
+                />`
+              : null}
+
+            ${!loading && filtersReady && sortedCards.length === 0
               ? html`
                   <div class="card empty-state">
                     <div style="font-weight:700; margin-bottom:4px;">No card meta telemetry matched these filters yet</div>

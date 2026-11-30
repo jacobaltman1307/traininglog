@@ -294,3 +294,129 @@ def test_db_wal_read_connection_visibility_and_clean_close(tmp_path: Path) -> No
     finally:
         db.close()
     assert len(db._read_conns) == 0
+
+
+def test_shared_meta_bundle_makes_dossiers_synergies_and_filters_instant(tmp_path: Path) -> None:
+    """Computing /api/meta/overview once must populate the shared slice bundle so
+    card dossiers, synergies, trends, and post-filters require zero recomputation.
+    """
+    url, app, server, thread = _start_server(tmp_path / "data")
+    try:
+        with httpx.Client(base_url=url, timeout=10.0) as client:
+            r = client.post(
+                "/api/meta/games/batch",
+                json={"project": "bundle-proj", "games": _sample_games(0, 120)},
+            )
+            assert r.status_code == 200
+
+            engine: MetaAnalyticsEngine = app.state.meta_engine
+            orig_compute = engine._compute_full_state_impl
+            calls = 0
+
+            def counting_compute(flt: MetaFilter, project_id: str) -> dict[str, Any]:
+                nonlocal calls
+                calls += 1
+                return orig_compute(flt, project_id)
+
+            engine._compute_full_state_impl = counting_compute  # type: ignore[method-assign]
+
+            base_params = {
+                "project": "bundle-proj",
+                "source": "league",
+                "manifest_hash": "m_stress",
+                "min_games": 10,
+            }
+            ov = client.get("/api/meta/overview", params=base_params)
+            assert ov.status_code == 200
+            cards = ov.json()["cards"]
+            assert len(cards) >= 5
+            assert calls == 1
+
+            # Clicking multiple card dossiers, synergies, daily trends, and changing min_games
+            # must all hit the shared bundle with ZERO recomputations.
+            for card in cards[:4]:
+                d = client.get(
+                    f"/api/meta/cards/{card['card_key']}",
+                    params={"project": "bundle-proj", "source": "league", "manifest_hash": "m_stress"},
+                )
+                assert d.status_code == 200
+                assert d.json()["card"]["card_key"] == card["card_key"]
+
+            syn = client.get(
+                "/api/meta/synergies",
+                params={"project": "bundle-proj", "source": "league", "manifest_hash": "m_stress", "level": "played"},
+            )
+            assert syn.status_code == 200
+
+            tr = client.get(
+                "/api/meta/trends",
+                params={"project": "bundle-proj", "source": "league", "manifest_hash": "m_stress", "bucket": "day"},
+            )
+            assert tr.status_code == 200
+            assert tr.json()["trends"]
+
+            ov_strict = client.get("/api/meta/overview", params={**base_params, "min_games": 50})
+            assert ov_strict.status_code == 200
+            assert calls == 1, f"Expected 1 shared bundle build, got {calls}"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
+
+def test_meta_progress_endpoint_reports_live_build_progress(tmp_path: Path) -> None:
+    """GET /api/meta/progress must respond immediately on the event loop with live
+    progress during an active meta build, and return active=False once done.
+    """
+    url, app, server, thread = _start_server(tmp_path / "data")
+    try:
+        with httpx.Client(base_url=url, timeout=10.0) as client:
+            r = client.post(
+                "/api/meta/games/batch",
+                json={"project": "prog-proj", "games": _sample_games(0, 80)},
+            )
+            assert r.status_code == 200
+
+            idle = client.get("/api/meta/progress", params={"project": "prog-proj"})
+            assert idle.status_code == 200
+            assert idle.json()["active"] is False
+
+            engine: MetaAnalyticsEngine = app.state.meta_engine
+            orig_compute = engine._compute_full_state_impl
+            entered = threading.Event()
+            release = threading.Event()
+
+            def slowed_compute(flt: MetaFilter, project_id: str) -> dict[str, Any]:
+                entered.set()
+                release.wait(timeout=3.0)
+                return orig_compute(flt, project_id)
+
+            engine._compute_full_state_impl = slowed_compute  # type: ignore[method-assign]
+
+            def run_overview() -> int:
+                with httpx.Client(base_url=url, timeout=10.0) as c:
+                    return c.get(
+                        "/api/meta/overview",
+                        params={"project": "prog-proj", "source": "league", "manifest_hash": "m_stress"},
+                    ).status_code
+
+            t = threading.Thread(target=run_overview, daemon=True)
+            t.start()
+            assert entered.wait(timeout=2.0)
+
+            try:
+                prog = client.get("/api/meta/progress", params={"project": "prog-proj"}, timeout=0.5)
+                assert prog.status_code == 200
+                body = prog.json()
+                assert body["active"] is True
+                assert body["pct"] > 0
+                assert body["label"]
+            finally:
+                release.set()
+                t.join(timeout=5.0)
+
+            done = client.get("/api/meta/progress", params={"project": "prog-proj"})
+            assert done.status_code == 200
+            assert done.json()["active"] is False
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)

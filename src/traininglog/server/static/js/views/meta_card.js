@@ -3,6 +3,7 @@ import {
   formatPct,
   formatSignedPct,
 } from "../api.js";
+import { MetaProgressBar } from "../components/meta_progress.js";
 import { UPlotChart } from "../uplot_chart.js";
 import { html, useEffect, useMemo, useState } from "../../vendor/ui.mjs";
 
@@ -149,7 +150,10 @@ export function MetaCardView({
       </div>
 
       ${loading
-        ? html`<div class="card muted">Loading card meta dossier…</div>`
+        ? html`<${MetaProgressBar}
+            project=${baseParams.get("project") || ""}
+            title=${`Generating meta dossier for ${cardKey}…`}
+          />`
         : error
           ? html`<div class="card pill critical">${error}</div>`
           : html`

@@ -3,6 +3,7 @@ import {
   formatPct,
   formatSignedPct,
 } from "../api.js";
+import { MetaProgressBar } from "../components/meta_progress.js";
 import { QuadrantChart } from "../components/quadrant_chart.js";
 import { UPlotChart } from "../uplot_chart.js";
 import { html, useEffect, useMemo, useState } from "../../vendor/ui.mjs";
@@ -232,6 +233,14 @@ export function ArtifactsMetaPanel({
             </div>
           </div>
         </div>
+
+        ${loading
+          ? html`<${MetaProgressBar}
+              project=${project || ""}
+              title="Generating artifact meta analytics…"
+              compact=${sortedArtifacts.length > 0}
+            />`
+          : null}
 
         ${!loading && sortedArtifacts.length === 0
           ? html`
@@ -804,6 +813,14 @@ export function LoadoutsMetaPanel({
           </div>
         </div>
       </div>
+
+      ${loading
+        ? html`<${MetaProgressBar}
+            project=""
+            title="Generating artifact loadout analytics…"
+            compact=${filteredLoadouts.length > 0}
+          />`
+        : null}
 
       ${!loading && filteredLoadouts.length === 0
         ? html`

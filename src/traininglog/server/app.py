@@ -54,6 +54,7 @@ def create_app(
         alert_dispatcher = AlertDispatcher(db, transport=alert_transport)
         anomaly_detector = AnomalyDetector(db, event_bus, alert_dispatcher)
 
+        meta_engine = MetaAnalyticsEngine(db)
         app.state.config = cfg
         app.state.db = db
         app.state.series_store = series_store
@@ -61,9 +62,44 @@ def create_app(
         app.state.event_bus = event_bus
         app.state.alert_dispatcher = alert_dispatcher
         app.state.anomaly_detector = anomaly_detector
-        app.state.meta_engine = MetaAnalyticsEngine(db)
+        app.state.meta_engine = meta_engine
 
         stop_event = asyncio.Event()
+        prewarm_tasks: dict[str, asyncio.Task[None]] = {}
+        prewarm_running: set[asyncio.Task[None]] = set()
+
+        def schedule_meta_prewarm(project: str | None = None, delay_sec: float = 3.0) -> None:
+            if stop_event.is_set():
+                return
+            key = project or "__default__"
+            prev = prewarm_tasks.get(key)
+            if prev is not None and not prev.done():
+                prev.cancel()
+
+            async def _runner() -> None:
+                try:
+                    await asyncio.sleep(max(0.1, float(delay_sec)))
+                    if stop_event.is_set():
+                        return
+                    work = asyncio.create_task(
+                        asyncio.to_thread(meta_engine.prewarm_default, project)
+                    )
+                    prewarm_running.add(work)
+                    try:
+                        await work
+                    finally:
+                        prewarm_running.discard(work)
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+                finally:
+                    if prewarm_tasks.get(key) is asyncio.current_task():
+                        prewarm_tasks.pop(key, None)
+
+            prewarm_tasks[key] = asyncio.create_task(_runner())
+
+        app.state.schedule_meta_prewarm = schedule_meta_prewarm
 
         async def stall_loop() -> None:
             interval = max(1, int(cfg.stall_check_interval_sec))
@@ -84,8 +120,16 @@ def create_app(
         finally:
             stop_event.set()
             stall_task.cancel()
+            for t in list(prewarm_tasks.values()):
+                t.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await stall_task
+            for t in list(prewarm_tasks.values()):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await t
+            for w in list(prewarm_running):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await w
             db.close()
 
     app = FastAPI(title="TrainingLog", version=__version__, lifespan=lifespan)

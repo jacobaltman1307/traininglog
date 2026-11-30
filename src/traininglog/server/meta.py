@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+import time
 from collections import OrderedDict, defaultdict
 from dataclasses import asdict, dataclass
 from typing import Any, Callable
@@ -88,18 +89,195 @@ class MetaFilter:
             payload["_extra"] = extra
         return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
+    def slice_filter(self) -> MetaFilter:
+        """Return the base data-slice filter with pure post-filters stripped.
+
+        All views over the same game/player slice (overview, synergies, every card
+        or artifact dossier, loadouts, catalog/level/domain/min_games filters) share
+        one computed bundle.
+        """
+        return MetaFilter(
+            project=self.project,
+            source=self.source,
+            manifest_hash=self.manifest_hash,
+            mode=self.mode,
+            exclude_bots=self.exclude_bots,
+            min_rating=self.min_rating,
+            max_rating=self.max_rating,
+            tier=self.tier,
+            top_k_agents=self.top_k_agents,
+            exclude_mirrors=self.exclude_mirrors,
+            min_games=0,
+            min_pair_games=self.min_pair_games,
+            since_ms=self.since_ms,
+            until_ms=self.until_ms,
+            faction=None,
+            card_type=None,
+            mana_cost_min=None,
+            mana_cost_max=None,
+            tag=None,
+            critic_perspective=self.critic_perspective,
+            artifact_level=None,
+            domain=None,
+        )
+
+    def dataset_key(self, project_id: str | None) -> str:
+        """Key identifying the raw SQLite dataset (independent of post-filters & mirrors)."""
+        payload = {
+            "project_id": project_id or "",
+            "source": self.source,
+            "manifest_hash": self.manifest_hash,
+            "mode": self.mode,
+            "exclude_bots": self.exclude_bots,
+            "min_rating": self.min_rating,
+            "max_rating": self.max_rating,
+            "tier": self.tier,
+            "top_k_agents": self.top_k_agents,
+            "since_ms": self.since_ms,
+            "until_ms": self.until_ms,
+            "critic_perspective": self.critic_perspective,
+        }
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
 
 class MetaAnalyticsEngine:
-    """Computes card meta analytics over SQLite telemetry with watermarked caching."""
+    """Computes card & artifact meta analytics over SQLite telemetry with shared bundle caching."""
 
     def __init__(self, db: Database, max_mem_cache: int = 64, max_concurrent_computes: int = 2):
         self.db = db
         self._max_mem_cache = max_mem_cache
         self._cache_lock = threading.RLock()
         self._mem_cache: OrderedDict[str, tuple[int, dict[str, Any]]] = OrderedDict()
+        self._ds_lock = threading.Lock()
+        self._ds_cache: tuple[str, int, dict[str, Any]] | None = None
         self._inflight_lock = threading.Lock()
         self._inflight: dict[tuple[str, int], threading.Event] = {}
         self._compute_sem = threading.Semaphore(max(1, int(max_concurrent_computes)))
+        self._progress_lock = threading.Lock()
+        self._progress: dict[str, dict[str, Any]] = {}
+        self._progress_tls = threading.local()
+        self._proj_name_to_id: dict[str, str] = {}
+
+    def _remember_project(self, project: str | None, project_id: str | None) -> None:
+        if project and project_id:
+            with self._progress_lock:
+                self._proj_name_to_id[project] = project_id
+
+    def _set_progress(
+        self,
+        project_id: str | None,
+        *,
+        active: bool,
+        stage: str = "idle",
+        label: str = "",
+        pct: float = 0.0,
+        processed: int = 0,
+        total: int = 0,
+        total_games: int = 0,
+        started_at: float | None = None,
+    ) -> float:
+        now = time.monotonic()
+        key = project_id or "_global"
+        with self._progress_lock:
+            if not active:
+                self._progress.pop(key, None)
+                return now
+            prev = self._progress.get(key)
+            start = (
+                started_at
+                if started_at is not None
+                else (prev["_started_at"] if prev is not None else now)
+            )
+            self._progress[key] = {
+                "active": True,
+                "project_id": project_id,
+                "stage": stage,
+                "label": label,
+                "pct": round(max(0.0, min(100.0, float(pct))), 1),
+                "processed": int(processed),
+                "total": int(total),
+                "total_games": int(total_games),
+                "elapsed_ms": int((now - start) * 1000),
+                "_started_at": start,
+            }
+            return start
+
+    def get_progress(self, project: str | None = None) -> dict[str, Any]:
+        """Return live progress for any in-flight meta computation without touching SQLite."""
+        now = time.monotonic()
+        with self._progress_lock:
+            if not self._progress:
+                return {
+                    "active": False,
+                    "project_id": None,
+                    "stage": "idle",
+                    "label": "",
+                    "pct": 0.0,
+                    "processed": 0,
+                    "total": 0,
+                    "total_games": 0,
+                    "elapsed_ms": 0,
+                }
+            entry: dict[str, Any] | None = None
+            if project:
+                entry = self._progress.get(project)
+                if entry is None:
+                    pid = self._proj_name_to_id.get(project)
+                    if pid:
+                        entry = self._progress.get(pid)
+            if entry is None:
+                entry = next(iter(self._progress.values()))
+            return {
+                "active": True,
+                "project_id": entry["project_id"],
+                "stage": entry["stage"],
+                "label": entry["label"],
+                "pct": entry["pct"],
+                "processed": entry["processed"],
+                "total": entry["total"],
+                "total_games": entry["total_games"],
+                "elapsed_ms": int((now - entry["_started_at"]) * 1000),
+            }
+
+    def _get_cached_dataset(
+        self,
+        flt: MetaFilter,
+        project_id: str,
+        *,
+        include_plays: bool = True,
+        include_artifacts: bool = True,
+        include_artifact_triggers: bool = True,
+        progress_started_at: float | None = None,
+    ) -> dict[str, Any]:
+        wm = self.db.get_meta_watermark(project_id)
+        ds_key = flt.dataset_key(project_id)
+        with self._ds_lock:
+            if self._ds_cache is not None:
+                c_key, c_wm, c_ds = self._ds_cache
+                if c_key == ds_key and c_wm == wm:
+                    has_plays = (not include_plays) or c_ds.get("_has_plays", False)
+                    has_arts = (not include_artifacts) or c_ds.get("_has_artifacts", False)
+                    has_trigs = (not include_artifact_triggers) or c_ds.get(
+                        "_has_artifact_triggers", False
+                    )
+                    if has_plays and has_arts and has_trigs:
+                        return c_ds
+
+        ds = self._load_filtered_dataset(
+            flt,
+            project_id,
+            include_plays=include_plays,
+            include_artifacts=include_artifacts,
+            include_artifact_triggers=include_artifact_triggers,
+            progress_started_at=progress_started_at,
+        )
+        ds["_has_plays"] = bool(include_plays)
+        ds["_has_artifacts"] = bool(include_artifacts)
+        ds["_has_artifact_triggers"] = bool(include_artifact_triggers)
+        if include_plays and include_artifacts:
+            with self._ds_lock:
+                self._ds_cache = (ds_key, wm, ds)
+        return ds
 
     def _get_mem_cached(self, cache_key: str, watermark: int) -> dict[str, Any] | None:
         with self._cache_lock:
@@ -212,6 +390,7 @@ class MetaAnalyticsEngine:
 
     def get_filters(self, project: str | None = None) -> dict[str, Any]:
         project_id = self.db.resolve_project_id(project)
+        self._remember_project(project, project_id)
         wm = self.db.get_meta_watermark(None)
         ck = f"filters:{project_id or ''}"
 
@@ -571,6 +750,7 @@ class MetaAnalyticsEngine:
         include_plays: bool = True,
         include_artifacts: bool = True,
         include_artifact_triggers: bool = False,
+        progress_started_at: float | None = None,
     ) -> dict[str, Any]:
         clauses = ["g.project_id = ?"]
         params: list[Any] = [project_id]
@@ -592,6 +772,16 @@ class MetaAnalyticsEngine:
             params.append(int(flt.until_ms))
 
         where = " AND ".join(clauses)
+
+        if progress_started_at is not None:
+            self._set_progress(
+                project_id,
+                active=True,
+                stage="loading_games",
+                label="Querying matching games…",
+                pct=2.0,
+                started_at=progress_started_at,
+            )
 
         with self.db.read_connection(use_row_factory=False) as conn:
             top_k_names: set[str] | None = None
@@ -623,6 +813,21 @@ class MetaAnalyticsEngine:
             art_id_to_key = {int(r[0]): str(r[1]) for r in art_rows}
             art_key_to_id = {str(r[1]): int(r[0]) for r in art_rows}
 
+            has_any_plays = (
+                include_plays
+                and conn.execute("SELECT 1 FROM meta_card_plays LIMIT 1").fetchone() is not None
+            )
+            has_any_game_arts = (
+                include_artifacts
+                and bool(art_id_to_key)
+                and conn.execute("SELECT 1 FROM meta_game_artifacts LIMIT 1").fetchone() is not None
+            )
+            has_any_art_triggers = (
+                include_artifact_triggers
+                and has_any_game_arts
+                and conn.execute("SELECT 1 FROM meta_artifact_triggers LIMIT 1").fetchone() is not None
+            )
+
             game_rows = conn.execute(
                 f"""
                 SELECT g.id, g.num_lanes, g.rounds, g.critic_perspective, g.day_bucket
@@ -647,7 +852,8 @@ class MetaAnalyticsEngine:
 
             if games_by_id:
                 gids = list(games_by_id.keys())
-                for i in range(0, len(gids), 900):
+                n_gids = len(gids)
+                for i in range(0, n_gids, 900):
                     chunk = gids[i : i + 900]
                     gp_rows = conn.execute(
                         f"""
@@ -673,6 +879,19 @@ class MetaAnalyticsEngine:
                                 dhash,
                                 float(oscore),
                             )
+                        )
+                    if progress_started_at is not None and (i == 0 or (i // 900) % 4 == 0 or i + 900 >= n_gids):
+                        done_g = min(n_gids, i + len(chunk))
+                        self._set_progress(
+                            project_id,
+                            active=True,
+                            stage="loading_games",
+                            label=f"Loading games & players ({done_g:,} / {n_gids:,})…",
+                            pct=4.0 + 14.0 * (done_g / max(1, n_gids)),
+                            processed=done_g,
+                            total=n_gids,
+                            total_games=n_gids,
+                            started_at=progress_started_at,
                         )
 
             # Filter whole games by participant constraints so opponent/regression pairings stay intact.
@@ -742,7 +961,7 @@ class MetaAnalyticsEngine:
 
             if filtered_gp_ids:
                 gp_play_ctx: dict[int, tuple[float, bool]] = {}
-                if include_plays or include_artifact_triggers:
+                if has_any_plays or has_any_art_triggers:
                     for g in filtered_games:
                         persp = g[3]
                         use_critic = (
@@ -753,7 +972,9 @@ class MetaAnalyticsEngine:
                         for p in g[5]:
                             gp_play_ctx[p[0]] = (p[8], use_critic)
 
-                for i in range(0, len(filtered_gp_ids), 900):
+                n_gp = len(filtered_gp_ids)
+                n_fg = len(filtered_games)
+                for i in range(0, n_gp, 900):
                     chunk = filtered_gp_ids[i : i + 900]
                     ph = ",".join("?" for _ in chunk)
                     gc_cur = conn.execute(
@@ -771,7 +992,7 @@ class MetaAnalyticsEngine:
                     for row in gc_cur:
                         cards_by_gp[row[0]].append(row[1:])
 
-                    if include_artifacts and art_id_to_key:
+                    if has_any_game_arts:
                         ga_cur = conn.execute(
                             f"""
                             SELECT game_player_id, artifact_id, slot, level, unlocked,
@@ -786,7 +1007,7 @@ class MetaAnalyticsEngine:
                         for row in ga_cur:
                             artifacts_by_gp[row[0]].append(row[1:])
 
-                    if include_artifact_triggers and art_id_to_key:
+                    if has_any_art_triggers:
                         at_cur = conn.execute(
                             f"""
                             SELECT game_player_id, artifact_id, round, turn,
@@ -813,7 +1034,7 @@ class MetaAnalyticsEngine:
                                 rb[2] += float(wp_a) - float(wp_b)
                                 rb[3] += 1
 
-                    if include_plays:
+                    if has_any_plays:
                         cp_cur = conn.execute(
                             f"""
                             SELECT game_player_id, card_id, turn, lane, lane_context,
@@ -874,6 +1095,20 @@ class MetaAnalyticsEngine:
                                 if wpa_val is not None:
                                     ctx_arr[2] += wpa_val
                                     ctx_arr[3] += 1
+
+                    if progress_started_at is not None and (i == 0 or (i // 900) % 2 == 0 or i + 900 >= n_gp):
+                        done_gp = min(n_gp, i + len(chunk))
+                        self._set_progress(
+                            project_id,
+                            active=True,
+                            stage="loading_cards",
+                            label=f"Reading card & play rows ({done_gp:,} / {n_gp:,} player-games)…",
+                            pct=18.0 + 44.0 * (done_gp / max(1, n_gp)),
+                            processed=done_gp,
+                            total=n_gp,
+                            total_games=n_fg,
+                            started_at=progress_started_at,
+                        )
 
         catalog = self._load_catalog_map(project_id, flt.manifest_hash)
         artifact_catalog = (
@@ -1634,6 +1869,7 @@ class MetaAnalyticsEngine:
 
     def _compute_full_state(self, flt: MetaFilter) -> dict[str, Any]:
         project_id = self.db.resolve_project_id(flt.project)
+        self._remember_project(flt.project, project_id)
         if not project_id:
             return {
                 "project": flt.project,
@@ -1653,10 +1889,30 @@ class MetaAnalyticsEngine:
             }
 
         with self._compute_sem:
-            return self._compute_full_state_impl(flt, project_id)
+            started_at = self._set_progress(
+                project_id,
+                active=True,
+                stage="loading_games",
+                label="Starting card meta analysis…",
+                pct=1.0,
+            )
+            self._progress_tls.started_at = started_at
+            try:
+                return self._compute_full_state_impl(flt, project_id)
+            finally:
+                self._progress_tls.started_at = None
+                self._set_progress(project_id, active=False)
 
     def _compute_full_state_impl(self, flt: MetaFilter, project_id: str) -> dict[str, Any]:
-        ds = self._load_filtered_dataset(flt, project_id, include_plays=True)
+        started_at: float | None = getattr(self._progress_tls, "started_at", None)
+        ds = self._get_cached_dataset(
+            flt,
+            project_id,
+            include_plays=True,
+            include_artifacts=True,
+            include_artifact_triggers=True,
+            progress_started_at=started_at,
+        )
         games = ds["games"]
         cards_by_gp = ds["cards_by_gp"]
         play_agg = ds["play_agg"]
@@ -1667,6 +1923,18 @@ class MetaAnalyticsEngine:
 
         total_games = len(games)
         total_pg = sum(len(g[5]) for g in games)
+        if started_at is not None and total_games > 0:
+            self._set_progress(
+                project_id,
+                active=True,
+                stage="aggregating_cards",
+                label=f"Aggregating card funnel & WPA across {total_games:,} games…",
+                pct=64.0,
+                processed=total_games,
+                total=total_games,
+                total_games=total_games,
+                started_at=started_at,
+            )
         if total_games == 0 or total_pg == 0:
             return {
                 "project": flt.project,
@@ -1929,6 +2197,18 @@ class MetaAnalyticsEngine:
         art_catalog = ds.get("artifact_catalog") or {}
         all_art_ids = sorted({ga[0] for alist in artifacts_by_gp.values() for ga in alist})
 
+        if started_at is not None:
+            self._set_progress(
+                project_id,
+                active=True,
+                stage="computing_ridge",
+                label=f"Solving Ridge impact regression ({len(all_card_ids)} cards)…",
+                pct=72.0,
+                processed=total_games,
+                total=total_games,
+                total_games=total_games,
+                started_at=started_at,
+            )
         impact_map, _, _ = self._compute_ridge_impact_joint(
             games, cards_by_gp, all_card_ids, artifacts_by_gp, all_art_ids
         )
@@ -1942,6 +2222,18 @@ class MetaAnalyticsEngine:
             if flt.min_pair_games is not None
             else max(3, min(15, total_pg // 50))
         )
+        if started_at is not None:
+            self._set_progress(
+                project_id,
+                active=True,
+                stage="computing_synergies",
+                label=f"Computing synergy & counter matrices ({total_games:,} games)…",
+                pct=80.0,
+                processed=total_games,
+                total=total_games,
+                total_games=total_games,
+                started_at=started_at,
+            )
         pair_metrics = self._compute_pair_metrics(
             games, cards_by_gp, card_base_wr, base_wr, eff_min_pair, all_card_ids
         )
@@ -2364,88 +2656,30 @@ class MetaAnalyticsEngine:
             },
         }
 
-    def get_overview(self, flt: MetaFilter) -> dict[str, Any]:
-        project_id = self.db.resolve_project_id(flt.project)
-        wm = self.db.get_meta_watermark(project_id)
-        ck = flt.canonical_key("overview", project_id)
+    def _build_card_details_map(
+        self, full: dict[str, Any], project_id: str | None
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+        """Pre-build all card dossiers and daily trends in a single pass from full state."""
+        internal = full.get("_internal")
+        if not internal:
+            return {}, {}
+        ds = internal["ds"]
+        stats_map = internal["stats"]
+        cards_by_id = internal["cards_by_id"]
+        card_synergies_map = internal["card_synergies"]
+        id_to_key = ds["id_to_key"]
+        all_cids = [cid for cid in stats_map.keys() if cid in cards_by_id]
 
-        def _compute() -> dict[str, Any]:
-            full = self._compute_full_state(flt)
-            return {
-                "project": full["project"],
-                "project_id": full["project_id"],
-                "kpis": full["kpis"],
-                "cards": full["cards"],
-            }
+        # Single pass over all games for ALL cards' daily trends (instead of 1 pass per card click)
+        trends_daily = self._compute_trends_from_ds(ds, all_cids, bucket="day")
 
-        res = self._cached_or_compute(ck, project_id, wm, _compute)
-        assert res is not None
-        return res
+        details: dict[str, dict[str, Any]] = {}
+        for cid in all_cids:
+            card_key = id_to_key.get(cid, str(cid))
+            card_summary = cards_by_id[cid]
+            st = stats_map[cid]
+            syns = card_synergies_map[cid]
 
-    def get_synergies(
-        self, flt: MetaFilter, level: str = "played", limit: int = 40
-    ) -> dict[str, Any]:
-        project_id = self.db.resolve_project_id(flt.project)
-        wm = self.db.get_meta_watermark(project_id)
-        ck = flt.canonical_key("synergies", project_id, f"{level}:{limit}")
-
-        def _compute() -> dict[str, Any]:
-            full = self._compute_full_state(flt)
-            syn = full["synergies"]
-            if level == "counters":
-                positive = sorted(syn.get("counters", []), key=lambda x: x["lift"], reverse=True)[:limit]
-                negative = sorted(syn.get("counters", []), key=lambda x: x["lift"])[:limit]
-            elif level == "card_artifact":
-                positive = syn.get("card_artifact", [])[:limit]
-                negative = syn.get("card_artifact_anti", [])[:limit]
-            elif level == "same_lane":
-                positive = syn.get("same_lane", [])[:limit]
-                negative = sorted(syn.get("same_lane", []), key=lambda x: x["lift"])[:limit]
-            elif level == "deck":
-                positive = syn.get("deck", [])[:limit]
-                negative = sorted(syn.get("deck", []), key=lambda x: x["lift"])[:limit]
-            else:
-                positive = syn.get("played", [])[:limit]
-                negative = syn.get("played_anti", [])[:limit]
-
-            return {
-                "project_id": full["project_id"],
-                "level": level,
-                "games": full["kpis"]["games"],
-                "positive": positive,
-                "negative": negative,
-            }
-
-        res = self._cached_or_compute(ck, project_id, wm, _compute)
-        assert res is not None
-        return res
-
-    def get_card_detail(self, card_key: str, flt: MetaFilter) -> dict[str, Any] | None:
-        project_id = self.db.resolve_project_id(flt.project)
-        if not project_id:
-            return None
-        wm = self.db.get_meta_watermark(project_id)
-        ck = flt.canonical_key("card_detail", project_id, card_key)
-
-        def _compute() -> dict[str, Any] | None:
-            # Use min_games=0 internally so clicking any known card still shows its dossier
-            eff_flt = MetaFilter(**{**asdict(flt), "min_games": 0})
-            full = self._compute_full_state(eff_flt)
-            internal = full.get("_internal")
-            if not internal:
-                return None
-            ds = internal["ds"]
-            cid = ds["key_to_id"].get(card_key)
-            if cid is None or cid not in internal["stats"]:
-                return None
-
-            card_summary = internal["cards_by_id"].get(cid)
-            if card_summary is None:
-                return None
-            st = internal["stats"][cid]
-            syns = internal["card_synergies"][cid]
-
-            # Mulligan stats
             mulligan = None
             if st["mull_offered"] > 0:
                 tossed = st["mull_offered"] - st["mull_kept"]
@@ -2457,23 +2691,20 @@ class MetaAnalyticsEngine:
                     "tossed_wr": _safe_div(st["mull_tossed_wins"], tossed),
                 }
 
-            # Lane context breakdown (if present)
             total_ctx_plays = sum(v[0] for v in st["lane_contexts"].values())
-            lane_contexts = []
-            for ctx_name, (cp, cw, cws, cwc) in sorted(
-                st["lane_contexts"].items(), key=lambda kv: -kv[1][0]
-            ):
-                lane_contexts.append(
-                    {
-                        "context": ctx_name,
-                        "plays": cp,
-                        "share": (cp / total_ctx_plays) if total_ctx_plays > 0 else 0.0,
-                        "win_rate": _safe_div(cw, cp),
-                        "critic_wpa": _safe_div(cws, cwc),
-                    }
+            lane_contexts = [
+                {
+                    "context": ctx_name,
+                    "plays": cp,
+                    "share": (cp / total_ctx_plays) if total_ctx_plays > 0 else 0.0,
+                    "win_rate": _safe_div(cw, cp),
+                    "critic_wpa": _safe_div(cws, cwc),
+                }
+                for ctx_name, (cp, cw, cws, cwc) in sorted(
+                    st["lane_contexts"].items(), key=lambda kv: -kv[1][0]
                 )
+            ]
 
-            # Turn curve
             total_turn_plays = sum(v[0] for v in st["turns"].values())
             turn_curve = []
             for t_num in sorted(st["turns"].keys()):
@@ -2489,28 +2720,22 @@ class MetaAnalyticsEngine:
                     }
                 )
 
-            # Top decks
-            top_decks = []
-            for dname, (dg, dw) in sorted(st["decks"].items(), key=lambda kv: -kv[1][0])[:10]:
-                top_decks.append(
-                    {
-                        "deck_name": dname,
-                        "games": dg,
-                        "share": (dg / st["games_in_deck"]) if st["games_in_deck"] > 0 else 0.0,
-                        "win_rate": _safe_div(dw, dg),
-                    }
-                )
+            top_decks = [
+                {
+                    "deck_name": dname,
+                    "games": dg,
+                    "share": (dg / st["games_in_deck"]) if st["games_in_deck"] > 0 else 0.0,
+                    "win_rate": _safe_div(dw, dg),
+                }
+                for dname, (dg, dw) in sorted(st["decks"].items(), key=lambda kv: -kv[1][0])[:10]
+            ]
 
-            # Synergies & counters
             played_sorted = sorted(syns["played"], key=lambda x: x["lift"], reverse=True)
             lane_sorted = sorted(syns["same_lane"], key=lambda x: x["lift"], reverse=True)
             deck_sorted = sorted(syns["deck"], key=lambda x: x["lift"], reverse=True)
             counters_sorted = sorted(syns["counters"], key=lambda x: x["lift"])
 
-            # Trend for this single card
-            trend = self._compute_trends_from_ds(ds, [cid], bucket="day").get(card_key, [])
-
-            return {
+            details[card_key] = {
                 "project_id": project_id,
                 "kpis": full["kpis"],
                 "card": card_summary,
@@ -2544,7 +2769,11 @@ class MetaAnalyticsEngine:
                     "played": [s for s in played_sorted if s["lift"] > 0][:10],
                     "same_lane": [s for s in lane_sorted if s["lift"] > 0][:10],
                     "deck": [s for s in deck_sorted if s["lift"] > 0][:10],
-                    "anti": [s for s in sorted(syns["played"] or syns["deck"], key=lambda x: x["lift"]) if s["lift"] < 0][:8],
+                    "anti": [
+                        s
+                        for s in sorted(syns["played"] or syns["deck"], key=lambda x: x["lift"])
+                        if s["lift"] < 0
+                    ][:8],
                 },
                 "counters": {
                     "worst_against": [c for c in counters_sorted if c["lift"] < 0][:8],
@@ -2556,10 +2785,106 @@ class MetaAnalyticsEngine:
                     reverse=True,
                 )[:12],
                 "top_decks": top_decks,
-                "trend": trend,
+                "trend": trends_daily.get(card_key, []),
+            }
+        return details, trends_daily
+
+    def _get_cards_bundle(
+        self, flt: MetaFilter, project_id: str | None, wm: int
+    ) -> dict[str, Any]:
+        """Compute once and cache all card overview, synergy, trend, and dossier payloads for a slice."""
+        base_flt = flt.slice_filter()
+        ck = base_flt.canonical_key("cards_bundle_v1", project_id)
+
+        def _compute() -> dict[str, Any]:
+            full = self._compute_full_state(base_flt)
+            details, trends_daily = self._build_card_details_map(full, full["project_id"])
+            return {
+                "project": full["project"],
+                "project_id": full["project_id"],
+                "kpis": full["kpis"],
+                "cards": full["cards"],
+                "synergies": full["synergies"],
+                "card_details": details,
+                "trends_daily": trends_daily,
             }
 
-        return self._cached_or_compute(ck, project_id, wm, _compute)
+        res = self._cached_or_compute(ck, project_id, wm, _compute)
+        assert res is not None
+        return res
+
+    def get_overview(self, flt: MetaFilter) -> dict[str, Any]:
+        project_id = self.db.resolve_project_id(flt.project)
+        self._remember_project(flt.project, project_id)
+        wm = self.db.get_meta_watermark(project_id)
+        bundle = self._get_cards_bundle(flt, project_id, wm)
+
+        cards = bundle["cards"]
+        has_post = (
+            flt.min_games > 0
+            or any(
+                v is not None and v != ""
+                for v in (flt.faction, flt.card_type, flt.mana_cost_min, flt.mana_cost_max, flt.tag)
+            )
+        )
+        if has_post:
+            filtered: list[dict[str, Any]] = []
+            for c in cards:
+                if not self._card_matches_catalog_filter(c.get("catalog"), flt):
+                    continue
+                if flt.min_games > 0 and c["games_in_deck"] < flt.min_games and c["games_drawn"] < flt.min_games:
+                    continue
+                filtered.append(c)
+            cards = filtered
+
+        kpis = {**bundle["kpis"], "cards": len(cards)}
+        return {
+            "project": flt.project or bundle["project"],
+            "project_id": bundle["project_id"],
+            "kpis": kpis,
+            "cards": cards,
+        }
+
+    def get_synergies(
+        self, flt: MetaFilter, level: str = "played", limit: int = 40
+    ) -> dict[str, Any]:
+        project_id = self.db.resolve_project_id(flt.project)
+        self._remember_project(flt.project, project_id)
+        wm = self.db.get_meta_watermark(project_id)
+        bundle = self._get_cards_bundle(flt, project_id, wm)
+        syn = bundle["synergies"]
+        if level == "counters":
+            positive = sorted(syn.get("counters", []), key=lambda x: x["lift"], reverse=True)[:limit]
+            negative = sorted(syn.get("counters", []), key=lambda x: x["lift"])[:limit]
+        elif level == "card_artifact":
+            positive = syn.get("card_artifact", [])[:limit]
+            negative = syn.get("card_artifact_anti", [])[:limit]
+        elif level == "same_lane":
+            positive = syn.get("same_lane", [])[:limit]
+            negative = sorted(syn.get("same_lane", []), key=lambda x: x["lift"])[:limit]
+        elif level == "deck":
+            positive = syn.get("deck", [])[:limit]
+            negative = sorted(syn.get("deck", []), key=lambda x: x["lift"])[:limit]
+        else:
+            positive = syn.get("played", [])[:limit]
+            negative = syn.get("played_anti", [])[:limit]
+
+        return {
+            "project_id": bundle["project_id"],
+            "level": level,
+            "games": bundle["kpis"]["games"],
+            "positive": positive,
+            "negative": negative,
+        }
+
+    def get_card_detail(self, card_key: str, flt: MetaFilter) -> dict[str, Any] | None:
+        project_id = self.db.resolve_project_id(flt.project)
+        self._remember_project(flt.project, project_id)
+        if not project_id:
+            return None
+        wm = self.db.get_meta_watermark(project_id)
+        bundle = self._get_cards_bundle(flt, project_id, wm)
+        return bundle["card_details"].get(card_key)
 
     def _compute_trends_from_ds(
         self, ds: dict[str, Any], card_ids: list[int], bucket: str = "day"
@@ -2648,14 +2973,28 @@ class MetaAnalyticsEngine:
         bucket: str = "day",
     ) -> dict[str, Any]:
         project_id = self.db.resolve_project_id(flt.project)
+        self._remember_project(flt.project, project_id)
         if not project_id:
             return {"project_id": None, "bucket": bucket, "trends": {}}
         wm = self.db.get_meta_watermark(project_id)
+
+        # Fast path: serve daily trends directly from the shared Cards Bundle with zero DB reads!
+        if bucket == "day":
+            bundle = self._get_cards_bundle(flt, project_id, wm)
+            trends_all = bundle.get("trends_daily") or {}
+            requested = [c for c in (cards or []) if c in trends_all]
+            if not requested:
+                requested = [c["card_key"] for c in bundle["cards"][:limit_cards]]
+            return {
+                "project_id": project_id,
+                "bucket": bucket,
+                "trends": {k: trends_all.get(k, []) for k in requested if k in trends_all},
+            }
+
         card_sig = ",".join(cards or [])
         ck = flt.canonical_key("trends", project_id, f"{card_sig}:{limit_cards}:{bucket}")
 
         def _compute() -> dict[str, Any]:
-            # Compute overview BEFORE acquiring _compute_sem so we never hold the semaphore across nested calls.
             requested = [c for c in (cards or []) if c]
             fallback_keys: list[str] | None = None
             if not requested:
@@ -2663,11 +3002,16 @@ class MetaAnalyticsEngine:
                 fallback_keys = [c["card_key"] for c in overview["cards"][:limit_cards]]
 
             with self._compute_sem:
-                ds = self._load_filtered_dataset(flt, project_id, include_plays=False)
+                ds = self._get_cached_dataset(
+                    flt,
+                    project_id,
+                    include_plays=False,
+                    include_artifacts=False,
+                    include_artifact_triggers=False,
+                )
                 selected_keys = [c for c in requested if c in ds["key_to_id"]]
                 if not selected_keys:
                     if fallback_keys is None:
-                        # Caller supplied card keys none of which matched; fall back outside sem below.
                         fallback_keys = []
                     selected_keys = [k for k in fallback_keys if k in ds["key_to_id"]]
                 if selected_keys:
@@ -2818,20 +3162,35 @@ class MetaAnalyticsEngine:
         }
         if not project_id:
             return empty
+        self._remember_project(flt.project, project_id)
         with self._compute_sem:
-            return self._compute_artifacts_full_state_impl(
-                flt, project_id, include_triggers=include_triggers
+            started_at = self._set_progress(
+                project_id,
+                active=True,
+                stage="loading_games",
+                label="Starting artifact meta analysis…",
+                pct=1.0,
             )
+            self._progress_tls.started_at = started_at
+            try:
+                return self._compute_artifacts_full_state_impl(
+                    flt, project_id, include_triggers=include_triggers
+                )
+            finally:
+                self._progress_tls.started_at = None
+                self._set_progress(project_id, active=False)
 
     def _compute_artifacts_full_state_impl(
         self, flt: MetaFilter, project_id: str, *, include_triggers: bool = False
     ) -> dict[str, Any]:
-        ds = self._load_filtered_dataset(
+        started_at: float | None = getattr(self._progress_tls, "started_at", None)
+        ds = self._get_cached_dataset(
             flt,
             project_id,
-            include_plays=False,
+            include_plays=True,
             include_artifacts=True,
-            include_artifact_triggers=include_triggers,
+            include_artifact_triggers=True,
+            progress_started_at=started_at,
         )
         games = ds["games"]
         cards_by_gp = ds["cards_by_gp"]
@@ -2851,6 +3210,18 @@ class MetaAnalyticsEngine:
             p for g in art_games for p in g[5] if artifacts_by_gp.get(p[0])
         ]
         total_pg = len(art_pg_list)
+        if started_at is not None and total_games > 0:
+            self._set_progress(
+                project_id,
+                active=True,
+                stage="aggregating_artifacts",
+                label=f"Aggregating artifacts & loadouts across {total_games:,} games…",
+                pct=68.0,
+                processed=total_games,
+                total=total_games,
+                total_games=total_games,
+                started_at=started_at,
+            )
 
         if total_games == 0 or total_pg == 0:
             return {
@@ -3805,101 +4176,37 @@ class MetaAnalyticsEngine:
             },
         }
 
-    def get_artifacts_overview(self, flt: MetaFilter) -> dict[str, Any]:
-        project_id = self.db.resolve_project_id(flt.project)
-        wm = self.db.get_meta_watermark(project_id)
-        ck = flt.canonical_key("artifacts_overview", project_id)
+    def _build_artifact_details_map(
+        self, full: dict[str, Any], project_id: str | None
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+        """Pre-build all artifact dossiers and daily trends in a single pass from full state."""
+        internal = full.get("_internal")
+        if not internal:
+            return {}, {}
+        ds = internal["ds"]
+        stats_map = internal["stats"]
+        artifacts_by_id = internal["artifacts_by_id"]
+        art_synergies_map = internal["art_synergies"]
+        art_trigger_agg = internal["art_trigger_agg"]
+        art_id_to_key = ds["art_id_to_key"]
+        all_aids = [aid for aid in stats_map.keys() if aid in artifacts_by_id]
 
-        def _compute() -> dict[str, Any]:
-            full = self._compute_artifacts_full_state(flt)
-            return {
-                "project": full["project"],
-                "project_id": full["project_id"],
-                "kpis": full["kpis"],
-                "artifacts": full["artifacts"],
-            }
+        trends_daily = self._compute_artifact_trends_from_ds(ds, all_aids, bucket="day")
 
-        res = self._cached_or_compute(ck, project_id, wm, _compute)
-        assert res is not None
-        return res
+        loadouts_by_art: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for lo in full["loadouts"]:
+            for a in lo["artifacts"]:
+                akey = a["artifact_key"]
+                if len(loadouts_by_art[akey]) < 8:
+                    loadouts_by_art[akey].append(lo)
 
-    def get_artifact_loadouts(self, flt: MetaFilter) -> dict[str, Any]:
-        project_id = self.db.resolve_project_id(flt.project)
-        wm = self.db.get_meta_watermark(project_id)
-        ck = flt.canonical_key("artifact_loadouts", project_id)
+        details: dict[str, dict[str, Any]] = {}
+        for aid in all_aids:
+            artifact_key = art_id_to_key.get(aid, str(aid))
+            art_summary = artifacts_by_id[aid]
+            st = stats_map[aid]
+            syns = art_synergies_map[aid]
 
-        def _compute() -> dict[str, Any]:
-            full = self._compute_artifacts_full_state(flt)
-            return {
-                "project": full["project"],
-                "project_id": full["project_id"],
-                "kpis": full["kpis"],
-                "loadouts": full["loadouts"],
-                "matchups": full["loadout_matchups"],
-            }
-
-        res = self._cached_or_compute(ck, project_id, wm, _compute)
-        assert res is not None
-        return res
-
-    def get_artifact_synergies(
-        self, flt: MetaFilter, level: str = "card_artifact", limit: int = 40
-    ) -> dict[str, Any]:
-        project_id = self.db.resolve_project_id(flt.project)
-        wm = self.db.get_meta_watermark(project_id)
-        ck = flt.canonical_key("artifact_synergies", project_id, f"{level}:{limit}")
-
-        def _compute() -> dict[str, Any]:
-            full = self._compute_artifacts_full_state(flt)
-            syn = full["synergies"]
-            if level == "artifact_pair":
-                positive = syn.get("artifact_pair", [])[:limit]
-                negative = syn.get("artifact_pair_anti", [])[:limit]
-            elif level == "artifact_counters":
-                positive = syn.get("artifact_counters_best", [])[:limit]
-                negative = syn.get("artifact_counters", [])[:limit]
-            else:
-                positive = syn.get("card_artifact", [])[:limit]
-                negative = syn.get("card_artifact_anti", [])[:limit]
-            return {
-                "project_id": full["project_id"],
-                "level": level,
-                "games": full["kpis"]["games"],
-                "positive": positive,
-                "negative": negative,
-            }
-
-        res = self._cached_or_compute(ck, project_id, wm, _compute)
-        assert res is not None
-        return res
-
-    def get_artifact_detail(self, artifact_key: str, flt: MetaFilter) -> dict[str, Any] | None:
-        project_id = self.db.resolve_project_id(flt.project)
-        if not project_id:
-            return None
-        wm = self.db.get_meta_watermark(project_id)
-        ck = flt.canonical_key("artifact_detail", project_id, artifact_key)
-
-        def _compute() -> dict[str, Any] | None:
-            eff_flt = MetaFilter(
-                **{**asdict(flt), "min_games": 0, "artifact_level": None, "domain": None}
-            )
-            full = self._compute_artifacts_full_state(eff_flt, include_triggers=True)
-            internal = full.get("_internal")
-            if not internal:
-                return None
-            ds = internal["ds"]
-            aid = ds["art_key_to_id"].get(artifact_key)
-            if aid is None or aid not in internal["stats"]:
-                return None
-
-            art_summary = internal["artifacts_by_id"].get(aid)
-            if art_summary is None:
-                return None
-            st = internal["stats"][aid]
-            syns = internal["art_synergies"][aid]
-
-            # Unlock round curve
             tot_uc = sum(v[0] for v in st["unlock_curve"].values())
             unlock_round_curve = []
             for r_num in sorted(st["unlock_curve"].keys()):
@@ -3915,8 +4222,7 @@ class MetaAnalyticsEngine:
                     }
                 )
 
-            # Trigger round curve (if trigger events logged)
-            trig_agg = internal["art_trigger_agg"].get(aid)
+            trig_agg = art_trigger_agg.get(aid)
             trigger_round_curve = []
             if trig_agg:
                 tot_tc = sum(v[0] for v in trig_agg["rounds"].values())
@@ -3933,18 +4239,16 @@ class MetaAnalyticsEngine:
                         }
                     )
 
-            # Top decks
-            top_decks = []
-            for dname, (dg, dw, du) in sorted(st["decks"].items(), key=lambda kv: -kv[1][0])[:10]:
-                top_decks.append(
-                    {
-                        "deck_name": dname,
-                        "games": dg,
-                        "share": (dg / st["equipped_games"]) if st["equipped_games"] > 0 else 0.0,
-                        "win_rate": _safe_div(dw, dg),
-                        "unlock_rate": _safe_div(du, dg),
-                    }
-                )
+            top_decks = [
+                {
+                    "deck_name": dname,
+                    "games": dg,
+                    "share": (dg / st["equipped_games"]) if st["equipped_games"] > 0 else 0.0,
+                    "win_rate": _safe_div(dw, dg),
+                    "unlock_rate": _safe_div(du, dg),
+                }
+                for dname, (dg, dw, du) in sorted(st["decks"].items(), key=lambda kv: -kv[1][0])[:10]
+            ]
 
             cards_sorted = sorted(syns["cards"], key=lambda x: x["lift"], reverse=True)
             enablers_sorted = sorted(
@@ -3955,18 +4259,7 @@ class MetaAnalyticsEngine:
             art_pairs_sorted = sorted(syns["artifacts"], key=lambda x: x["lift"], reverse=True)
             counters_sorted = sorted(syns["counters"], key=lambda x: x["lift"])
 
-            # Loadouts containing this artifact
-            featured_loadouts = [
-                lo
-                for lo in full["loadouts"]
-                if any(a["artifact_key"] == artifact_key for a in lo["artifacts"])
-            ][:8]
-
-            trend = self._compute_artifact_trends_from_ds(ds, [aid], bucket="day").get(
-                artifact_key, []
-            )
-
-            return {
+            details[artifact_key] = {
                 "project_id": project_id,
                 "kpis": full["kpis"],
                 "artifact": art_summary,
@@ -4006,12 +4299,116 @@ class MetaAnalyticsEngine:
                     "worst_against": [c for c in counters_sorted if c["lift"] < 0][:8],
                     "best_against": [c for c in reversed(counters_sorted) if c["lift"] > 0][:8],
                 },
-                "featured_loadouts": featured_loadouts,
+                "featured_loadouts": loadouts_by_art.get(artifact_key, []),
                 "top_decks": top_decks,
-                "trend": trend,
+                "trend": trends_daily.get(artifact_key, []),
+            }
+        return details, trends_daily
+
+    def _get_artifacts_bundle(
+        self, flt: MetaFilter, project_id: str | None, wm: int
+    ) -> dict[str, Any]:
+        """Compute once and cache all artifact overview, loadout, synergy, trend, and dossier payloads."""
+        base_flt = flt.slice_filter()
+        ck = base_flt.canonical_key("artifacts_bundle_v1", project_id)
+
+        def _compute() -> dict[str, Any]:
+            full = self._compute_artifacts_full_state(base_flt, include_triggers=True)
+            details, trends_daily = self._build_artifact_details_map(full, full["project_id"])
+            return {
+                "project": full["project"],
+                "project_id": full["project_id"],
+                "kpis": full["kpis"],
+                "artifacts": full["artifacts"],
+                "loadouts": full["loadouts"],
+                "loadout_matchups": full["loadout_matchups"],
+                "synergies": full["synergies"],
+                "artifact_details": details,
+                "trends_daily": trends_daily,
             }
 
-        return self._cached_or_compute(ck, project_id, wm, _compute)
+        res = self._cached_or_compute(ck, project_id, wm, _compute)
+        assert res is not None
+        return res
+
+    def get_artifacts_overview(self, flt: MetaFilter) -> dict[str, Any]:
+        project_id = self.db.resolve_project_id(flt.project)
+        self._remember_project(flt.project, project_id)
+        wm = self.db.get_meta_watermark(project_id)
+        bundle = self._get_artifacts_bundle(flt, project_id, wm)
+
+        artifacts = bundle["artifacts"]
+        has_post = (
+            flt.min_games > 0
+            or flt.artifact_level is not None
+            or (flt.domain is not None and flt.domain != "")
+        )
+        if has_post:
+            filtered: list[dict[str, Any]] = []
+            for a in artifacts:
+                if not self._artifact_matches_catalog_filter(
+                    a.get("catalog"), int(a.get("level") or 0), flt
+                ):
+                    continue
+                if flt.min_games > 0 and a["games_equipped"] < flt.min_games:
+                    continue
+                filtered.append(a)
+            artifacts = filtered
+
+        kpis = {**bundle["kpis"], "artifacts": len(artifacts)}
+        return {
+            "project": flt.project or bundle["project"],
+            "project_id": bundle["project_id"],
+            "kpis": kpis,
+            "artifacts": artifacts,
+        }
+
+    def get_artifact_loadouts(self, flt: MetaFilter) -> dict[str, Any]:
+        project_id = self.db.resolve_project_id(flt.project)
+        self._remember_project(flt.project, project_id)
+        wm = self.db.get_meta_watermark(project_id)
+        bundle = self._get_artifacts_bundle(flt, project_id, wm)
+        return {
+            "project": flt.project or bundle["project"],
+            "project_id": bundle["project_id"],
+            "kpis": bundle["kpis"],
+            "loadouts": bundle["loadouts"],
+            "matchups": bundle["loadout_matchups"],
+        }
+
+    def get_artifact_synergies(
+        self, flt: MetaFilter, level: str = "card_artifact", limit: int = 40
+    ) -> dict[str, Any]:
+        project_id = self.db.resolve_project_id(flt.project)
+        self._remember_project(flt.project, project_id)
+        wm = self.db.get_meta_watermark(project_id)
+        bundle = self._get_artifacts_bundle(flt, project_id, wm)
+        syn = bundle["synergies"]
+        if level == "artifact_pair":
+            positive = syn.get("artifact_pair", [])[:limit]
+            negative = syn.get("artifact_pair_anti", [])[:limit]
+        elif level == "artifact_counters":
+            positive = syn.get("artifact_counters_best", [])[:limit]
+            negative = syn.get("artifact_counters", [])[:limit]
+        else:
+            positive = syn.get("card_artifact", [])[:limit]
+            negative = syn.get("card_artifact_anti", [])[:limit]
+        return {
+            "project_id": bundle["project_id"],
+            "level": level,
+            "games": bundle["kpis"]["games"],
+            "positive": positive,
+            "negative": negative,
+        }
+
+    def get_artifact_detail(self, artifact_key: str, flt: MetaFilter) -> dict[str, Any] | None:
+        project_id = self.db.resolve_project_id(flt.project)
+        self._remember_project(flt.project, project_id)
+        if not project_id:
+            return None
+        wm = self.db.get_meta_watermark(project_id)
+        bundle = self._get_artifacts_bundle(flt, project_id, wm)
+        return bundle["artifact_details"].get(artifact_key)
 
     def _compute_artifact_trends_from_ds(
         self, ds: dict[str, Any], artifact_ids: list[int], bucket: str = "day"
@@ -4100,9 +4497,23 @@ class MetaAnalyticsEngine:
         bucket: str = "day",
     ) -> dict[str, Any]:
         project_id = self.db.resolve_project_id(flt.project)
+        self._remember_project(flt.project, project_id)
         if not project_id:
             return {"project_id": None, "bucket": bucket, "trends": {}}
         wm = self.db.get_meta_watermark(project_id)
+
+        if bucket == "day":
+            bundle = self._get_artifacts_bundle(flt, project_id, wm)
+            trends_all = bundle.get("trends_daily") or {}
+            requested = [a for a in (artifacts or []) if a in trends_all]
+            if not requested:
+                requested = [a["artifact_key"] for a in bundle["artifacts"][:limit_artifacts]]
+            return {
+                "project_id": project_id,
+                "bucket": bucket,
+                "trends": {k: trends_all.get(k, []) for k in requested if k in trends_all},
+            }
+
         art_sig = ",".join(artifacts or [])
         ck = flt.canonical_key("artifact_trends", project_id, f"{art_sig}:{limit_artifacts}:{bucket}")
 
@@ -4114,8 +4525,12 @@ class MetaAnalyticsEngine:
                 fallback_keys = [a["artifact_key"] for a in overview["artifacts"][:limit_artifacts]]
 
             with self._compute_sem:
-                ds = self._load_filtered_dataset(
-                    flt, project_id, include_plays=False, include_artifacts=True
+                ds = self._get_cached_dataset(
+                    flt,
+                    project_id,
+                    include_plays=False,
+                    include_artifacts=True,
+                    include_artifact_triggers=False,
                 )
                 selected_keys = [a for a in requested if a in ds["art_key_to_id"]]
                 if not selected_keys:
@@ -4136,6 +4551,26 @@ class MetaAnalyticsEngine:
         res = self._cached_or_compute(ck, project_id, wm, _compute)
         assert res is not None
         return res
+
+    def prewarm_default(self, project: str | None = None) -> None:
+        """Warm the default filter slice (cards bundle + artifacts bundle if present)."""
+        flt_meta = self.get_filters(project=project)
+        project_id = flt_meta.get("project_id")
+        if not project_id or int(flt_meta.get("total_games") or 0) <= 0:
+            return
+        defaults = flt_meta.get("defaults") or {}
+        base_flt = MetaFilter(
+            project=flt_meta.get("project"),
+            source=defaults.get("source"),
+            manifest_hash=defaults.get("manifest_hash"),
+            mode="1v1",
+            exclude_bots=True,
+            min_games=0,
+        )
+        wm = self.db.get_meta_watermark(project_id)
+        self._get_cards_bundle(base_flt, project_id, wm)
+        if int(flt_meta.get("total_artifact_games") or 0) > 0:
+            self._get_artifacts_bundle(base_flt, project_id, wm)
 
     def get_artifact_patch_diff(
         self,
