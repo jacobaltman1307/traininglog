@@ -271,15 +271,51 @@ export function MetaView({
   ]);
 
   useEffect(() => {
+    let timer = null;
+    let inFlight = false;
+    let pending = false;
+    let cancelled = false;
+
+    async function runRefresh() {
+      if (cancelled) return;
+      if (inFlight) {
+        pending = true;
+        return;
+      }
+      inFlight = true;
+      try {
+        const tasks = [loadFilters(), loadOverview()];
+        if (subTab === "synergies") tasks.push(loadSynergies());
+        if (subTab === "patch_diff") tasks.push(loadPatchDiffAndTrends());
+        await Promise.all(tasks);
+      } finally {
+        inFlight = false;
+        if (pending && !cancelled) {
+          pending = false;
+          timer = setTimeout(runRefresh, 1500);
+        }
+      }
+    }
+
     const close = connectSSE((ev) => {
+      if (cancelled) return;
       if (ev.type === "meta_updated") {
-        loadFilters();
-        loadOverview();
-        if (subTab === "synergies") loadSynergies();
-        if (subTab === "patch_diff") loadPatchDiffAndTrends();
+        if (inFlight) {
+          pending = true;
+          return;
+        }
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          timer = null;
+          runRefresh();
+        }, 1500);
       }
     });
-    return close;
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      close();
+    };
   }, [subTab, project, source, manifestHash]);
 
   function toggleSort(col) {

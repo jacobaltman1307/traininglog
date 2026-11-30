@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 from typing import Any
 
@@ -193,7 +194,7 @@ class AlertDispatcher:
         anomaly_id: int | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        rules = self.db.list_alert_rules(enabled_only=True)
+        rules = await asyncio.to_thread(self.db.list_alert_rules, enabled_only=True)
         run_id = run["id"] if run else None
         results: list[dict[str, Any]] = []
 
@@ -202,7 +203,7 @@ class AlertDispatcher:
                 continue
             if event_type not in rule["events"]:
                 continue
-            if self._should_skip_cooldown(rule, run_id, event_type):
+            if await asyncio.to_thread(self._should_skip_cooldown, rule, run_id, event_type):
                 continue
 
             status, code, err, payload_log = await self._send_to_channel(
@@ -214,7 +215,8 @@ class AlertDispatcher:
                 run=run,
                 metadata=metadata,
             )
-            ev = self.db.record_alert_event(
+            ev = await asyncio.to_thread(
+                self.db.record_alert_event,
                 rule_id=rule["id"],
                 run_id=run_id,
                 anomaly_id=anomaly_id,
@@ -229,7 +231,7 @@ class AlertDispatcher:
         return results
 
     async def send_test(self, rule_id: str) -> dict[str, Any] | None:
-        rule = self.db.get_alert_rule(rule_id)
+        rule = await asyncio.to_thread(self.db.get_alert_rule, rule_id)
         if rule is None:
             return None
         fake_run = {
@@ -249,7 +251,8 @@ class AlertDispatcher:
             run=fake_run,
             metadata={"test": True},
         )
-        return self.db.record_alert_event(
+        return await asyncio.to_thread(
+            self.db.record_alert_event,
             rule_id=rule["id"],
             run_id=None,
             anomaly_id=None,

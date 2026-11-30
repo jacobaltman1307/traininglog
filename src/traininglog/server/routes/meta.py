@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import gzip
 import io
@@ -101,16 +102,17 @@ def upsert_catalog(req: CardCatalogUpsertRequest, request: Request) -> Response:
     return _strict_json_response(res)
 
 
-@router.post("/games/batch")
-async def ingest_games_batch(
-    request: Request,
-    project: str = Query("default"),
-    source: str = Query("league"),
-    manifest_hash: str = Query(""),
-    value_scale: str = Query("prob"),
-) -> Response:
-    raw_body = await request.body()
-    if "gzip" in request.headers.get("content-encoding", "").lower():
+def _parse_and_ingest_games_batch(
+    *,
+    db: Any,
+    raw_body: bytes,
+    content_encoding: str,
+    project: str,
+    source: str,
+    manifest_hash: str,
+    value_scale: str,
+) -> tuple[dict[str, Any], str | None]:
+    if "gzip" in content_encoding.lower():
         try:
             raw_body = gzip.decompress(raw_body)
         except OSError as exc:
@@ -118,8 +120,9 @@ async def ingest_games_batch(
 
     text = raw_body.decode("utf-8", errors="replace").strip()
     if not text:
-        return _strict_json_response(
-            {"project": project, "inserted": 0, "duplicates": 0, "total_plays": 0}
+        return (
+            {"project": project, "inserted": 0, "duplicates": 0, "total_plays": 0},
+            None,
         )
 
     eff_project = project
@@ -171,7 +174,7 @@ async def ingest_games_batch(
     if len(games) > 5000:
         raise HTTPException(status_code=400, detail="Batch size exceeds 5000 games limit")
 
-    res = request.app.state.db.insert_meta_games_batch(
+    res = db.insert_meta_games_batch(
         project=eff_project,
         games=games,
         default_source=eff_source,
@@ -179,6 +182,29 @@ async def ingest_games_batch(
         default_match_id=eff_match_id,
         default_run_id=eff_run_id,
         value_scale=eff_scale,
+    )
+    return res, eff_run_id
+
+
+@router.post("/games/batch")
+async def ingest_games_batch(
+    request: Request,
+    project: str = Query("default"),
+    source: str = Query("league"),
+    manifest_hash: str = Query(""),
+    value_scale: str = Query("prob"),
+) -> Response:
+    raw_body = await request.body()
+    content_encoding = request.headers.get("content-encoding", "")
+    res, eff_run_id = await asyncio.to_thread(
+        _parse_and_ingest_games_batch,
+        db=request.app.state.db,
+        raw_body=raw_body,
+        content_encoding=content_encoding,
+        project=project,
+        source=source,
+        manifest_hash=manifest_hash,
+        value_scale=value_scale,
     )
     if res["inserted"] > 0:
         request.app.state.event_bus.publish("meta_updated", res, run_id=eff_run_id)

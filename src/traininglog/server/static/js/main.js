@@ -119,10 +119,19 @@ function App() {
     setUnauthorizedHandler(() => setShowTokenModal(true));
     refreshAll();
 
+    let refreshTimer = null;
+    function scheduleRefreshAll() {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        refreshAll();
+      }, 400);
+    }
+
     const close = connectSSE(
       (ev) => {
         if (ev.type === "run_created" || ev.type === "run_deleted") {
-          refreshAll();
+          scheduleRefreshAll();
         } else if (ev.type === "run_updated" && ev.data) {
           setRuns((prev) =>
             prev.map((r) => (r.id === ev.data.id ? ev.data : r))
@@ -133,12 +142,15 @@ function App() {
             prev.map((r) => (r.id === updated.id ? updated : r))
           );
         } else if (ev.type === "anomaly" || ev.type === "anomaly_resolved") {
-          refreshAll();
+          scheduleRefreshAll();
         }
       },
       { onStatus: setSseStatus }
     );
-    return close;
+    return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      close();
+    };
   }, []);
 
   function navigate(hash) {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
 import math
@@ -42,13 +43,53 @@ def sanitize_json_value(val: Any) -> Any:
     return val
 
 
+class _TrackedRLock:
+    """RLock wrapper that tracks per-thread re-entrant ownership depth."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._local = threading.local()
+
+    def owned_by_current_thread(self) -> bool:
+        return getattr(self._local, "depth", 0) > 0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        acquired = (
+            self._lock.acquire(blocking, timeout)
+            if timeout != -1
+            else self._lock.acquire(blocking)
+        )
+        if acquired:
+            self._local.depth = getattr(self._local, "depth", 0) + 1
+        return acquired
+
+    def release(self) -> None:
+        depth = getattr(self._local, "depth", 0)
+        if depth > 0:
+            self._local.depth = depth - 1
+        self._lock.release()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
 class Database:
-    """Thread-safe SQLite WAL database wrapper."""
+    """Thread-safe SQLite WAL database wrapper with concurrent read connections."""
 
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
+        raw_path = str(db_path)
+        self._is_memory = raw_path == ":memory:" or raw_path.startswith("file::memory:")
+        if not self._is_memory:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = _TrackedRLock()
+        self._read_local = threading.local()
+        self._read_conns_lock = threading.Lock()
+        self._read_conns: set[sqlite3.Connection] = set()
+        self._closed = False
         self._conn = sqlite3.connect(
             str(self.db_path),
             check_same_thread=False,
@@ -59,10 +100,72 @@ class Database:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
-            self._conn.execute("PRAGMA busy_timeout=10000;")
+            self._conn.execute("PRAGMA busy_timeout=15000;")
+            self._conn.execute("PRAGMA temp_store=MEMORY;")
+            self._conn.execute("PRAGMA cache_size=-32768;")
         self.init_schema()
 
+    def _get_read_conn(self) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = getattr(self._read_local, "conn", None)
+        if conn is not None:
+            return conn
+        conn = sqlite3.connect(
+            str(self.db_path),
+            check_same_thread=False,
+            timeout=30.0,
+            isolation_level=None,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON;")
+        conn.execute("PRAGMA busy_timeout=15000;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-8192;")
+        with self._read_conns_lock:
+            if self._closed:
+                conn.close()
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            self._read_conns.add(conn)
+        self._read_local.conn = conn
+        return conn
+
+    @contextlib.contextmanager
+    def read_connection(self, *, use_row_factory: bool = True):
+        """Yield a concurrent WAL read-only connection without acquiring the write lock.
+
+        Falls back to the primary connection under ``_lock`` when using an in-memory
+        database or when the current thread already holds the write lock (so reads
+        inside a write transaction see uncommitted changes).
+        """
+        if self._is_memory or self._lock.owned_by_current_thread():
+            with self._lock:
+                prev = self._conn.row_factory
+                if not use_row_factory:
+                    self._conn.row_factory = None
+                try:
+                    yield self._conn
+                finally:
+                    if not use_row_factory:
+                        self._conn.row_factory = prev
+            return
+
+        conn = self._get_read_conn()
+        prev = conn.row_factory
+        if not use_row_factory:
+            conn.row_factory = None
+        try:
+            yield conn
+        finally:
+            if not use_row_factory:
+                conn.row_factory = prev
+
     def close(self) -> None:
+        with self._read_conns_lock:
+            self._closed = True
+            conns = list(self._read_conns)
+            self._read_conns.clear()
+        for c in conns:
+            with contextlib.suppress(Exception):
+                c.close()
         with self._lock:
             self._conn.close()
 
@@ -555,6 +658,12 @@ class Database:
     # ------------------------------------------------------------------
 
     def ensure_project(self, name: str, description: str = "") -> dict[str, Any]:
+        with self.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM projects WHERE name = ?", (name,)
+            ).fetchone()
+            if row is not None:
+                return dict(row)
         ts = now_ms()
         with self._lock:
             row = self._conn.execute(
@@ -575,8 +684,8 @@ class Database:
             return dict(row)
 
     def list_projects(self) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT p.*,
                        COUNT(r.id) AS total_runs,
@@ -668,8 +777,8 @@ class Database:
         return d
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
+        with self.read_connection() as conn:
+            row = conn.execute(
                 """
                 SELECT r.*,
                        p.name AS project_name,
@@ -730,8 +839,8 @@ class Database:
             LIMIT ?
         """
         params.append(limit)
-        with self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
+        with self.read_connection() as conn:
+            rows = conn.execute(sql, params).fetchall()
             result = [self._hydrate_run(r) for r in rows]
         if tag:
             result = [r for r in result if tag in r["tags"]]
@@ -917,8 +1026,8 @@ class Database:
             return self.get_run(run_id)
 
     def find_stale_running_runs(self, cutoff_ms: int) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT r.*, p.name AS project_name, 0 AS open_anomaly_count
                 FROM runs r
@@ -973,8 +1082,8 @@ class Database:
                 )
 
     def list_histogram_names(self, run_id: str) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT name, COUNT(*) AS snapshots, MIN(step) AS min_step, MAX(step) AS max_step
                 FROM histograms
@@ -987,8 +1096,8 @@ class Database:
             return [dict(r) for r in rows]
 
     def get_histograms(self, run_id: str, name: str, limit: int = 50) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT * FROM histograms
                 WHERE run_id = ? AND name = ?
@@ -1051,9 +1160,9 @@ class Database:
             clauses.append("stream = ?")
             params.append(stream)
         where = " AND ".join(clauses)
-        with self._lock:
+        with self.read_connection() as conn:
             if after_id == 0:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     f"""
                     SELECT * FROM (
                         SELECT * FROM console_logs WHERE {where} ORDER BY id DESC LIMIT ?
@@ -1062,7 +1171,7 @@ class Database:
                     (*params, limit),
                 ).fetchall()
             else:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     f"SELECT * FROM console_logs WHERE {where} ORDER BY id ASC LIMIT ?",
                     (*params, limit),
                 ).fetchall()
@@ -1122,8 +1231,8 @@ class Database:
             clauses.append("a.resolved = ?")
             params.append(int(resolved))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT a.*, r.name AS run_name, p.name AS project_name
                 FROM anomalies a
@@ -1192,19 +1301,19 @@ class Database:
             return self._hydrate_rule(row)
 
     def get_alert_rule(self, rule_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
+        with self.read_connection() as conn:
+            row = conn.execute(
                 "SELECT * FROM alert_rules WHERE id = ?", (rule_id,)
             ).fetchone()
             return self._hydrate_rule(row) if row else None
 
     def list_alert_rules(self, enabled_only: bool = False) -> list[dict[str, Any]]:
-        with self._lock:
+        with self.read_connection() as conn:
             sql = "SELECT * FROM alert_rules"
             if enabled_only:
                 sql += " WHERE enabled = 1"
             sql += " ORDER BY created_at DESC"
-            rows = self._conn.execute(sql).fetchall()
+            rows = conn.execute(sql).fetchall()
             return [self._hydrate_rule(r) for r in rows]
 
     def update_alert_rule(self, rule_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
@@ -1251,9 +1360,9 @@ class Database:
             return cur.rowcount > 0
 
     def last_alert_sent_at(self, rule_id: str, run_id: str | None, event_type: str) -> int | None:
-        with self._lock:
+        with self.read_connection() as conn:
             if run_id is None:
-                row = self._conn.execute(
+                row = conn.execute(
                     """
                     SELECT MAX(sent_at) AS ts FROM alert_events
                     WHERE rule_id = ? AND run_id IS NULL AND event_type = ? AND status = 'sent'
@@ -1261,7 +1370,7 @@ class Database:
                     (rule_id, event_type),
                 ).fetchone()
             else:
-                row = self._conn.execute(
+                row = conn.execute(
                     """
                     SELECT MAX(sent_at) AS ts FROM alert_events
                     WHERE rule_id = ? AND run_id = ? AND event_type = ? AND status = 'sent'
@@ -1310,8 +1419,8 @@ class Database:
                 return dict(row)
 
     def list_alert_events(self, limit: int = 100) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT e.*, r.name AS rule_name, r.channel AS channel
                 FROM alert_events e
@@ -1360,9 +1469,9 @@ class Database:
     def list_commands(
         self, run_id: str, status: str | None = None, limit: int = 50
     ) -> list[dict[str, Any]]:
-        with self._lock:
+        with self.read_connection() as conn:
             if status:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     """
                     SELECT * FROM run_commands
                     WHERE run_id = ? AND status = ?
@@ -1372,7 +1481,7 @@ class Database:
                     (run_id, status, limit),
                 ).fetchall()
             else:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     """
                     SELECT * FROM run_commands
                     WHERE run_id = ?
@@ -1444,8 +1553,8 @@ class Database:
         return len(tags) > 0 or row.get("storage_mode") == "uploaded"
 
     def _resolve_project_id(self, project: str) -> str | None:
-        with self._lock:
-            row = self._conn.execute(
+        with self.read_connection() as conn:
+            row = conn.execute(
                 "SELECT id FROM projects WHERE id = ? OR name = ?",
                 (project, project),
             ).fetchone()
@@ -1604,8 +1713,8 @@ class Database:
             return res
 
     def get_checkpoint(self, ckpt_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
+        with self.read_connection() as conn:
+            row = conn.execute(
                 """
                 SELECT c.*, p.name AS project_name,
                        ar.glicko_mu, ar.glicko_rd, ar.glicko_vol, ar.elo,
@@ -1626,7 +1735,7 @@ class Database:
             if row is None:
                 return None
             d = self._hydrate_checkpoint(row)
-            latest_plast = self._conn.execute(
+            latest_plast = conn.execute(
                 """
                 SELECT id, hard_dead_pct, dormant_pct, weak_pct, mean_rank_ratio_pct, created_at
                 FROM plasticity_reports
@@ -1642,8 +1751,8 @@ class Database:
         proj_id = self._resolve_project_id(project)
         if not proj_id:
             return None
-        with self._lock:
-            row = self._conn.execute(
+        with self.read_connection() as conn:
+            row = conn.execute(
                 "SELECT id FROM checkpoints WHERE project_id = ? AND name = ?",
                 (proj_id, name),
             ).fetchone()
@@ -1683,8 +1792,8 @@ class Database:
             clauses.append("c.is_bot = 0")
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT c.*, p.name AS project_name,
                        ar.glicko_mu, ar.glicko_rd, ar.glicko_vol, ar.elo,
@@ -1711,7 +1820,7 @@ class Database:
                     continue
                 if saved_only and not self.is_saved_or_named_checkpoint(d):
                     continue
-                latest_plast = self._conn.execute(
+                latest_plast = conn.execute(
                     """
                     SELECT id, hard_dead_pct, dormant_pct, weak_pct, mean_rank_ratio_pct, created_at
                     FROM plasticity_reports
@@ -2418,8 +2527,8 @@ class Database:
             params.extend([pat, pat])
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT c.*, p.name AS project_name,
                        ar.glicko_mu, ar.glicko_rd, ar.glicko_vol, ar.elo,
@@ -2489,8 +2598,8 @@ class Database:
         if len(agent_ids) < 2:
             return {"agents": agents, "cells": cells}
 
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT mp1.agent_id AS agent_a,
                        mp2.agent_id AS agent_b,
@@ -2543,8 +2652,8 @@ class Database:
             proj_clause = "WHERE (p.name = ? OR p.id = ?)"
             params.extend([project, project])
 
-        with self._lock:
-            side_row = self._conn.execute(
+        with self.read_connection() as conn:
+            side_row = conn.execute(
                 f"""
                 SELECT COALESCE(SUM(m.p1_side_wins), 0) AS p1_wins,
                        COALESCE(SUM(m.p2_side_wins), 0) AS p2_wins,
@@ -2557,7 +2666,7 @@ class Database:
                 params,
             ).fetchone()
 
-            seat_rows = self._conn.execute(
+            seat_rows = conn.execute(
                 f"""
                 SELECT mp.seat,
                        SUM(mp.wins) AS wins,
@@ -2574,7 +2683,7 @@ class Database:
                 params,
             ).fetchall()
 
-            deck_rows = self._conn.execute(
+            deck_rows = conn.execute(
                 f"""
                 SELECT mp1.deck_or_faction AS deck_a,
                        mp2.deck_or_faction AS deck_b,
@@ -2654,8 +2763,8 @@ class Database:
             clauses.append("EXISTS (SELECT 1 FROM match_participants mp WHERE mp.match_id = m.id AND mp.agent_id = ?)")
             params.append(opponent_id)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock:
-            m_rows = self._conn.execute(
+        with self.read_connection() as conn:
+            m_rows = conn.execute(
                 f"""
                 SELECT m.*, p.name AS project_name
                 FROM matches m
@@ -2670,7 +2779,7 @@ class Database:
             for mr in m_rows:
                 d = dict(mr)
                 d["metadata"] = json.loads(d.pop("metadata_json") or "{}")
-                parts = self._conn.execute(
+                parts = conn.execute(
                     """
                     SELECT mp.*, c.name AS agent_name, c.arch AS arch
                     FROM match_participants mp
@@ -2704,8 +2813,8 @@ class Database:
             clauses.append("rh.run_id = ?")
             params.append(run_id)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT rh.*, c.name AS agent_name
                 FROM rating_history rh
@@ -2834,8 +2943,8 @@ class Database:
         return d
 
     def get_plasticity_report(self, report_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
+        with self.read_connection() as conn:
+            row = conn.execute(
                 """
                 SELECT pr.*, p.name AS project_name, c.name AS checkpoint_name
                 FROM plasticity_reports pr
@@ -2875,8 +2984,8 @@ class Database:
             clauses.append("pr.arch = ?")
             params.append(arch)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT pr.*, p.name AS project_name, c.name AS checkpoint_name
                 FROM plasticity_reports pr
@@ -2986,8 +3095,8 @@ class Database:
             return res
 
     def get_replay(self, replay_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
+        with self.read_connection() as conn:
+            row = conn.execute(
                 """
                 SELECT rp.*, p.name AS project_name, r.name AS run_name
                 FROM replays rp
@@ -3067,8 +3176,8 @@ class Database:
         order_col = sort_map.get(sort_by, "rp.created_at")
         order_dir = "ASC" if str(order).lower() == "asc" else "DESC"
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT rp.*, p.name AS project_name, r.name AS run_name
                 FROM replays rp
@@ -3128,17 +3237,17 @@ class Database:
             return existing
 
     def count_replay_blob_refs(self, *, blob_sha256: str | None = None, trace_sha256: str | None = None) -> dict[str, int]:
-        with self._lock:
+        with self.read_connection() as conn:
             blob_refs = 0
             trace_refs = 0
             if blob_sha256:
-                row = self._conn.execute(
+                row = conn.execute(
                     "SELECT COUNT(*) AS n FROM replays WHERE blob_sha256 = ?",
                     (blob_sha256,),
                 ).fetchone()
                 blob_refs = int(row["n"]) if row else 0
             if trace_sha256:
-                row = self._conn.execute(
+                row = conn.execute(
                     "SELECT COUNT(*) AS n FROM replays WHERE trace_sha256 = ?",
                     (trace_sha256,),
                 ).fetchone()
@@ -3251,8 +3360,8 @@ class Database:
             params.append(run_id)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT cs.card_name,
                        cs.step,
@@ -3361,8 +3470,8 @@ class Database:
         params.extend(selected)
         where = f"WHERE {' AND '.join(clauses)}"
 
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT cs.card_name,
                        cs.step,
@@ -3404,8 +3513,8 @@ class Database:
             clauses.append("cs.run_id = ?")
             params.append(run_id)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT p.name AS project_name,
                        cs.run_id,
@@ -3500,8 +3609,8 @@ class Database:
         )
 
     def list_distribution_names(self, run_id: str) -> list[str]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 "SELECT DISTINCT name FROM distributions WHERE run_id = ? ORDER BY name ASC",
                 (run_id,),
             ).fetchall()
@@ -3519,8 +3628,8 @@ class Database:
             clauses.append("name = ?")
             params.append(name)
         where = " AND ".join(clauses)
-        with self._lock:
-            rows = self._conn.execute(
+        with self.read_connection() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT step, name, labels_json, probs_json, entropy, recorded_at
                 FROM distributions
@@ -3555,14 +3664,14 @@ class Database:
     # ------------------------------------------------------------------
 
     def resolve_project_id(self, project: str | None) -> str | None:
-        with self._lock:
+        with self.read_connection() as conn:
             if project:
-                row = self._conn.execute(
+                row = conn.execute(
                     "SELECT id FROM projects WHERE name = ? OR id = ? LIMIT 1",
                     (project, project),
                 ).fetchone()
                 return str(row["id"]) if row else None
-            row = self._conn.execute(
+            row = conn.execute(
                 """
                 SELECT project_id, COUNT(*) AS n
                 FROM meta_games
@@ -3573,7 +3682,7 @@ class Database:
             ).fetchone()
             if row is not None:
                 return str(row["project_id"])
-            row2 = self._conn.execute(
+            row2 = conn.execute(
                 "SELECT id FROM projects ORDER BY created_at DESC LIMIT 1"
             ).fetchone()
             return str(row2["id"]) if row2 else None
@@ -3599,28 +3708,29 @@ class Database:
         return int(row["version"]) if row else 1
 
     def get_meta_watermark(self, project_id: str | None) -> int:
-        with self._lock:
+        with self.read_connection() as conn:
             if project_id:
-                row = self._conn.execute(
+                row = conn.execute(
                     "SELECT version FROM meta_watermarks WHERE project_id = ?",
                     (project_id,),
                 ).fetchone()
                 return int(row["version"]) if row else 0
-            row = self._conn.execute(
+            row = conn.execute(
                 "SELECT COALESCE(SUM(version), 0) AS v FROM meta_watermarks"
             ).fetchone()
             return int(row["v"]) if row else 0
 
     def get_meta_cache(self, cache_key: str, watermark: int) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
+        with self.read_connection() as conn:
+            row = conn.execute(
                 "SELECT watermark, payload_gz FROM meta_cache WHERE cache_key = ?",
                 (cache_key,),
             ).fetchone()
             if row is None or int(row["watermark"]) != int(watermark):
                 return None
-            raw = gzip.decompress(bytes(row["payload_gz"])).decode("utf-8")
-            return json.loads(raw)
+            payload_gz = bytes(row["payload_gz"])
+        raw = gzip.decompress(payload_gz).decode("utf-8")
+        return json.loads(raw)
 
     def set_meta_cache(
         self,
@@ -3898,39 +4008,23 @@ class Database:
             with self._conn:
                 card_map = self._ensure_meta_cards_locked(project_id, all_card_keys)
 
-                valid_matches = {
-                    str(r["id"])
-                    for r in (
-                        self._conn.execute(
-                            f"SELECT id FROM matches WHERE id IN ({','.join('?' for _ in match_ids)})",
-                            tuple(match_ids),
+                def _fetch_existing_ids(table: str, ids: set[str]) -> set[str]:
+                    if not ids:
+                        return set()
+                    found: set[str] = set()
+                    id_list = list(ids)
+                    for i in range(0, len(id_list), 500):
+                        chunk = id_list[i : i + 500]
+                        rows = self._conn.execute(
+                            f"SELECT id FROM {table} WHERE id IN ({','.join('?' for _ in chunk)})",
+                            tuple(chunk),
                         ).fetchall()
-                        if match_ids
-                        else []
-                    )
-                }
-                valid_runs = {
-                    str(r["id"])
-                    for r in (
-                        self._conn.execute(
-                            f"SELECT id FROM runs WHERE id IN ({','.join('?' for _ in run_ids)})",
-                            tuple(run_ids),
-                        ).fetchall()
-                        if run_ids
-                        else []
-                    )
-                }
-                valid_replays = {
-                    str(r["id"])
-                    for r in (
-                        self._conn.execute(
-                            f"SELECT id FROM replays WHERE id IN ({','.join('?' for _ in replay_ids)})",
-                            tuple(replay_ids),
-                        ).fetchall()
-                        if replay_ids
-                        else []
-                    )
-                }
+                        found.update(str(r["id"]) for r in rows)
+                    return found
+
+                valid_matches = _fetch_existing_ids("matches", match_ids)
+                valid_runs = _fetch_existing_ids("runs", run_ids)
+                valid_replays = _fetch_existing_ids("replays", replay_ids)
                 existing_source_keys: set[str] = set()
                 if source_keys:
                     for i in range(0, len(source_keys), 500):

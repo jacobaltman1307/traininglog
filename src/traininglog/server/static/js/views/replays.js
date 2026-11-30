@@ -91,12 +91,20 @@ export function ReplaysView({
   }, [project, runId, formatFilter, deckFilter, search, traceOnly, minSwing, sortBy]);
 
   useEffect(() => {
+    let timer = null;
     const close = connectSSE((ev) => {
       if (ev.type === "replay_recorded") {
-        loadReplays();
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          timer = null;
+          loadReplays();
+        }, 500);
       }
     });
-    return close;
+    return () => {
+      if (timer) clearTimeout(timer);
+      close();
+    };
   }, [project, runId, formatFilter, sortBy]);
 
   async function inspectReplay(replay) {

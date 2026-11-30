@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from typing import Any
 
@@ -47,7 +48,7 @@ class RunFinishRequest(BaseModel):
 
 
 @router.post("/runs")
-async def create_or_resume_run(req: RunCreateRequest, request: Request) -> dict[str, Any]:
+def create_or_resume_run(req: RunCreateRequest, request: Request) -> dict[str, Any]:
     db = request.app.state.db
     bus = request.app.state.event_bus
     run, created = db.create_or_resume_run(req.model_dump())
@@ -55,34 +56,33 @@ async def create_or_resume_run(req: RunCreateRequest, request: Request) -> dict[
     return {"run": run, "created": created}
 
 
-@router.post("/runs/{run_id}/events")
-async def ingest_events(
-    run_id: str, req: EventBatchRequest, request: Request
-) -> dict[str, Any]:
-    db = request.app.state.db
-    series_store = request.app.state.series_store
-    bus = request.app.state.event_bus
-    detector = request.app.state.anomaly_detector
-
+def _ingest_events_sync(
+    *,
+    db: Any,
+    series_store: Any,
+    bus: Any,
+    run_id: str,
+    req: EventBatchRequest,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, list[tuple[int, int, float]]], int]:
     existing = db.get_run(run_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
 
     if not req.events:
         if not db.check_and_mark_batch(run_id, req.seq):
-            return {"status": "duplicate", "seq": req.seq, "accepted": 0}
-        return {"status": "ok", "seq": req.seq, "accepted": 0, "anomalies": 0}
+            return {"status": "duplicate", "seq": req.seq, "accepted": 0}, None, {}, 0
+        return {"status": "ok", "seq": req.seq, "accepted": 0, "anomalies": 0}, None, {}, 0
 
     all_have_event_seq = all("event_seq" in ev and ev["event_seq"] is not None for ev in req.events)
     if all_have_event_seq:
         event_seqs = [int(ev["event_seq"]) for ev in req.events]
         new_seqs = db.filter_and_mark_event_seqs(run_id, event_seqs)
         if not new_seqs:
-            return {"status": "duplicate", "seq": req.seq, "accepted": 0}
+            return {"status": "duplicate", "seq": req.seq, "accepted": 0}, None, {}, 0
         events_to_process = [ev for ev in req.events if int(ev["event_seq"]) in new_seqs]
     else:
         if not db.check_and_mark_batch(run_id, req.seq):
-            return {"status": "duplicate", "seq": req.seq, "accepted": 0}
+            return {"status": "duplicate", "seq": req.seq, "accepted": 0}, None, {}, 0
         events_to_process = req.events
 
     points_raw: dict[str, list[tuple[int, int, Any]]] = {}
@@ -182,12 +182,36 @@ async def ingest_events(
     if inserted_logs:
         bus.publish("console_batch", {"lines": inserted_logs}, run_id=run_id)
 
+    return None, updated_run, points_parsed, len(events_to_process)
+
+
+@router.post("/runs/{run_id}/events")
+async def ingest_events(
+    run_id: str, req: EventBatchRequest, request: Request
+) -> dict[str, Any]:
+    db = request.app.state.db
+    series_store = request.app.state.series_store
+    bus = request.app.state.event_bus
+    detector = request.app.state.anomaly_detector
+
+    early, updated_run, points_parsed, accepted = await asyncio.to_thread(
+        _ingest_events_sync,
+        db=db,
+        series_store=series_store,
+        bus=bus,
+        run_id=run_id,
+        req=req,
+    )
+    if early is not None:
+        return early
+    assert updated_run is not None
+
     anomalies = await detector.inspect_scalars(updated_run, points_parsed)
 
     return {
         "status": "ok",
         "seq": req.seq,
-        "accepted": len(events_to_process),
+        "accepted": accepted,
         "anomalies": len(anomalies),
     }
 
@@ -200,7 +224,8 @@ async def finish_run(
     detector = request.app.state.anomaly_detector
     state = req.state if req.state in ("finished", "crashed", "killed") else "finished"
 
-    run = db.finish_run(
+    run = await asyncio.to_thread(
+        db.finish_run,
         run_id,
         state=state,
         summary_updates=req.summary or None,

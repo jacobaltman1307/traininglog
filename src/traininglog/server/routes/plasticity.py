@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -39,7 +40,7 @@ async def post_plasticity(
     db = request.app.state.db
     bus = request.app.state.event_bus
     detector = request.app.state.anomaly_detector
-    report = db.insert_plasticity_report(req.model_dump())
+    report = await asyncio.to_thread(db.insert_plasticity_report, req.model_dump())
     bus.publish("plasticity_recorded", report, run_id=report.get("run_id"))
     anomalies = await detector.inspect_plasticity(report)
     return {"report": report, "anomalies": anomalies}

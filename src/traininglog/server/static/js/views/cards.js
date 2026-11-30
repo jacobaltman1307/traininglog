@@ -104,13 +104,21 @@ export function CardsView({
   }, [runId, distRunId, selectedDistName, (runs || []).length]);
 
   useEffect(() => {
+    let timer = null;
     const close = connectSSE((ev) => {
       if (ev.type === "cards_updated") {
-        loadCards();
-        if (distRunId) loadDistributions(distRunId, selectedDistName);
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          timer = null;
+          loadCards();
+          if (distRunId) loadDistributions(distRunId, selectedDistName);
+        }, 500);
       }
     });
-    return close;
+    return () => {
+      if (timer) clearTimeout(timer);
+      close();
+    };
   }, [project, runId, distRunId, selectedDistName]);
 
   function toggleSort(col) {

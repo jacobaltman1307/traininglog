@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -52,7 +53,7 @@ async def post_match(req: MatchCreateRequest, request: Request) -> dict[str, Any
         raise HTTPException(
             status_code=400, detail="Match requires at least 2 participants"
         )
-    res = db.record_match(req.model_dump())
+    res = await asyncio.to_thread(db.record_match, req.model_dump())
     if not res["duplicate"]:
         bus.publish(
             "match_recorded",

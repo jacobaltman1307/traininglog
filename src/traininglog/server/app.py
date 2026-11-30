@@ -108,7 +108,7 @@ def create_app(
         return await call_next(request)
 
     @app.get("/api/health")
-    def health() -> dict[str, Any]:
+    async def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "version": __version__,

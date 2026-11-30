@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
 import math
@@ -178,30 +179,30 @@ def _analyze_rl_trace(trace_obj: Any) -> tuple[Any, float, int | None]:
     return sanitized, max_swing, blunder_turn
 
 
-@router.post("/replays")
-async def upload_replay(
-    request: Request,
-    file: UploadFile = File(...),
-    trace_file: UploadFile | None = File(None),
-    project: str = Form("default"),
-    run_id: str | None = Form(None),
-    match_id: str | None = Form(None),
-    title: str | None = Form(None),
-    format: str | None = Form(None),
-    step: int | None = Form(None),
-    p1_name: str = Form(""),
-    p2_name: str = Form(""),
-    winner: int | None = Form(None),
-    tags_json: str = Form("[]"),
-    pinned: bool = Form(False),
-    rl_trace_json: str | None = Form(None),
-    meta_json: str = Form("{}"),
-    max_value_swing: float | None = Form(None),
-    blunder_turn: int | None = Form(None),
+def _process_and_store_replay(
+    *,
+    db: Any,
+    blob_store: Any,
+    raw_bytes: bytes,
+    filename: str,
+    upload_content_type: str | None,
+    raw_trace_bytes: bytes | None,
+    project: str,
+    run_id: str | None,
+    match_id: str | None,
+    title: str | None,
+    format: str | None,
+    step: int | None,
+    p1_name: str,
+    p2_name: str,
+    winner: int | None,
+    tags_json: str,
+    pinned: bool,
+    meta_json: str,
+    max_value_swing: float | None,
+    blunder_turn: int | None,
 ) -> dict[str, Any]:
-    raw_bytes = await file.read()
-    filename = file.filename or "replay.bin"
-    fmt, mime = _detect_format_and_mime(raw_bytes, filename, format, file.content_type)
+    fmt, mime = _detect_format_and_mime(raw_bytes, filename, format, upload_content_type)
 
     extracted = _extract_cardgame_metadata(raw_bytes) if fmt in ("json", "cardgame_replay_json") else {}
     if extracted.get("format") and (not format or format.strip().lower() == "auto"):
@@ -221,14 +222,7 @@ async def upload_replay(
     except json.JSONDecodeError:
         meta = {}
 
-    blob_store = request.app.state.blob_store
     blob_sha, size_bytes = blob_store.save_bytes("replays", raw_bytes)
-
-    raw_trace_bytes: bytes | None = None
-    if trace_file is not None:
-        raw_trace_bytes = await trace_file.read()
-    elif rl_trace_json:
-        raw_trace_bytes = rl_trace_json.encode("utf-8")
 
     has_rl_trace = False
     trace_sha: str | None = None
@@ -251,9 +245,7 @@ async def upload_replay(
         eff_swing = float(max_value_swing)
     eff_blunder = blunder_turn if blunder_turn is not None else computed_blunder
 
-    db = request.app.state.db
-    bus = request.app.state.event_bus
-    replay = db.insert_replay(
+    return db.insert_replay(
         {
             "project": project,
             "run_id": run_id,
@@ -285,7 +277,61 @@ async def upload_replay(
             "meta": meta,
         }
     )
-    bus.publish("replay_recorded", replay, run_id=replay.get("run_id"))
+
+
+@router.post("/replays")
+async def upload_replay(
+    request: Request,
+    file: UploadFile = File(...),
+    trace_file: UploadFile | None = File(None),
+    project: str = Form("default"),
+    run_id: str | None = Form(None),
+    match_id: str | None = Form(None),
+    title: str | None = Form(None),
+    format: str | None = Form(None),
+    step: int | None = Form(None),
+    p1_name: str = Form(""),
+    p2_name: str = Form(""),
+    winner: int | None = Form(None),
+    tags_json: str = Form("[]"),
+    pinned: bool = Form(False),
+    rl_trace_json: str | None = Form(None),
+    meta_json: str = Form("{}"),
+    max_value_swing: float | None = Form(None),
+    blunder_turn: int | None = Form(None),
+) -> dict[str, Any]:
+    raw_bytes = await file.read()
+    filename = file.filename or "replay.bin"
+    raw_trace_bytes: bytes | None = None
+    if trace_file is not None:
+        raw_trace_bytes = await trace_file.read()
+    elif rl_trace_json:
+        raw_trace_bytes = rl_trace_json.encode("utf-8")
+
+    replay = await asyncio.to_thread(
+        _process_and_store_replay,
+        db=request.app.state.db,
+        blob_store=request.app.state.blob_store,
+        raw_bytes=raw_bytes,
+        filename=filename,
+        upload_content_type=file.content_type,
+        raw_trace_bytes=raw_trace_bytes,
+        project=project,
+        run_id=run_id,
+        match_id=match_id,
+        title=title,
+        format=format,
+        step=step,
+        p1_name=p1_name,
+        p2_name=p2_name,
+        winner=winner,
+        tags_json=tags_json,
+        pinned=pinned,
+        meta_json=meta_json,
+        max_value_swing=max_value_swing,
+        blunder_turn=blunder_turn,
+    )
+    request.app.state.event_bus.publish("replay_recorded", replay, run_id=replay.get("run_id"))
     return {"replay": replay}
 
 

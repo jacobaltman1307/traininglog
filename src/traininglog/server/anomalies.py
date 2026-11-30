@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import statistics
 import threading
@@ -106,7 +107,7 @@ class AnomalyDetector:
         run_id = run["id"]
         project_id = run["project_id"]
         st = self._get_state(run_id)
-        kl_thr, ent_floor = self._get_thresholds(project_id)
+        kl_thr, ent_floor = await asyncio.to_thread(self._get_thresholds, project_id)
         detected: list[tuple[str, str, str, int, float | None, str]] = []
         now = int(time.time() * 1000)
 
@@ -183,7 +184,8 @@ class AnomalyDetector:
 
         emitted: list[dict[str, Any]] = []
         for kind, severity, metric, step, val, msg in detected:
-            row = self.db.insert_anomaly(
+            row = await asyncio.to_thread(
+                self.db.insert_anomaly,
                 run_id=run_id,
                 project_id=project_id,
                 kind=kind,
@@ -212,14 +214,15 @@ class AnomalyDetector:
 
     async def check_stalled_runs(self, stall_timeout_sec: int) -> list[dict[str, Any]]:
         cutoff_ms = now_ms() - int(stall_timeout_sec) * 1000
-        stale_runs = self.db.find_stale_running_runs(cutoff_ms)
+        stale_runs = await asyncio.to_thread(self.db.find_stale_running_runs, cutoff_ms)
         stalled_anomalies: list[dict[str, Any]] = []
         for run in stale_runs:
-            updated = self.db.mark_run_stalled(run["id"])
+            updated = await asyncio.to_thread(self.db.mark_run_stalled, run["id"])
             if updated is None:
                 continue
             msg = f"Run '{updated['name']}' stalled (no heartbeat for >{stall_timeout_sec}s at step {updated['current_step']:,})"
-            anom = self.db.insert_anomaly(
+            anom = await asyncio.to_thread(
+                self.db.insert_anomaly,
                 run_id=updated["id"],
                 project_id=updated["project_id"],
                 kind="stalled",
@@ -251,7 +254,8 @@ class AnomalyDetector:
 
         if run["state"] == "crashed":
             msg = error_message or f"Run '{run['name']}' crashed at step {run['current_step']:,}"
-            anom = self.db.insert_anomaly(
+            anom = await asyncio.to_thread(
+                self.db.insert_anomaly,
                 run_id=run["id"],
                 project_id=run["project_id"],
                 kind="crashed",
@@ -285,7 +289,7 @@ class AnomalyDetector:
         """Check ReDo dormant neuron % and mean effective rank ratio against diagnostic thresholds."""
         project_id = report["project_id"]
         run_id = report.get("run_id")
-        run = self.db.get_run(run_id) if run_id else None
+        run = await asyncio.to_thread(self.db.get_run, run_id) if run_id else None
         model_name = report.get("model_name") or "model"
         step = report.get("step")
 
@@ -329,7 +333,8 @@ class AnomalyDetector:
         for kind, severity, metric, val, msg in findings:
             anom_id = None
             if run_id and run is not None:
-                row = self.db.insert_anomaly(
+                row = await asyncio.to_thread(
+                    self.db.insert_anomaly,
                     run_id=run_id,
                     project_id=project_id,
                     kind=kind,
@@ -381,7 +386,7 @@ class AnomalyDetector:
         rating_rd: float,
     ) -> None:
         run_id = agent.get("run_id")
-        run = self.db.get_run(run_id) if run_id else None
+        run = await asyncio.to_thread(self.db.get_run, run_id) if run_id else None
         msg = (
             f"New league high rating for '{agent['name']}': "
             f"{rating_mu:.1f} ± {2.0 * rating_rd:.1f} Glicko-2 (95% CI)"
