@@ -80,6 +80,8 @@ class MetaFilter:
     critic_perspective: str | None = None
     artifact_level: int | None = None
     domain: str | None = None
+    upgrade_type: str | None = None
+    upgrade_scope: str | None = None
 
     def canonical_key(self, prefix: str, project_id: str | None, extra: str = "") -> str:
         payload = asdict(self)
@@ -247,6 +249,7 @@ class MetaAnalyticsEngine:
         include_plays: bool = True,
         include_artifacts: bool = True,
         include_artifact_triggers: bool = True,
+        include_upgrades: bool = True,
         progress_started_at: float | None = None,
     ) -> dict[str, Any]:
         wm = self.db.get_meta_watermark(project_id)
@@ -260,7 +263,8 @@ class MetaAnalyticsEngine:
                     has_trigs = (not include_artifact_triggers) or c_ds.get(
                         "_has_artifact_triggers", False
                     )
-                    if has_plays and has_arts and has_trigs:
+                    has_upgs = (not include_upgrades) or c_ds.get("_has_upgrades", False)
+                    if has_plays and has_arts and has_trigs and has_upgs:
                         return c_ds
 
         ds = self._load_filtered_dataset(
@@ -269,12 +273,14 @@ class MetaAnalyticsEngine:
             include_plays=include_plays,
             include_artifacts=include_artifacts,
             include_artifact_triggers=include_artifact_triggers,
+            include_upgrades=include_upgrades,
             progress_started_at=progress_started_at,
         )
         ds["_has_plays"] = bool(include_plays)
         ds["_has_artifacts"] = bool(include_artifacts)
         ds["_has_artifact_triggers"] = bool(include_artifact_triggers)
-        if include_plays and include_artifacts:
+        ds["_has_upgrades"] = bool(include_upgrades)
+        if include_plays and include_artifacts and include_upgrades:
             with self._ds_lock:
                 self._ds_cache = (ds_key, wm, ds)
         return ds
@@ -419,10 +425,12 @@ class MetaAnalyticsEngine:
                         "card_types": [],
                         "artifact_domains": [],
                         "artifact_levels": [],
+                        "upgrade_types": [],
                         "critic_perspectives": [],
                         "rating_range": {"min": None, "max": None},
                         "total_games": 0,
                         "total_artifact_games": 0,
+                        "total_upgrade_games": 0,
                         "defaults": {"source": None, "manifest_hash": None},
                     }
 
@@ -560,12 +568,40 @@ class MetaAnalyticsEngine:
                     (project_id,),
                 ).fetchone()
 
+                upg_types_rows = conn.execute(
+                    """
+                    SELECT DISTINCT upgrade_type FROM (
+                        SELECT upgrade_type FROM meta_card_catalog
+                        WHERE project_id = ? AND upgrade_type IS NOT NULL AND upgrade_type != ''
+                        UNION
+                        SELECT cu.upgrade_type FROM meta_card_upgrades cu
+                        JOIN meta_game_players gp ON gp.id = cu.game_player_id
+                        JOIN meta_games g ON g.id = gp.game_id
+                        WHERE g.project_id = ? AND cu.upgrade_type IS NOT NULL AND cu.upgrade_type != ''
+                    )
+                    ORDER BY upgrade_type ASC
+                    """,
+                    (project_id, project_id),
+                ).fetchall()
+
+                upg_games_row = conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT gp.game_id) AS cnt
+                    FROM meta_game_cards gc
+                    JOIN meta_game_players gp ON gp.id = gc.game_player_id
+                    JOIN meta_games g ON g.id = gp.game_id
+                    WHERE g.project_id = ? AND (gc.max_upgrade_level > 0 OR gc.upgrade_count > 0)
+                    """,
+                    (project_id,),
+                ).fetchone()
+
             sources = [dict(r) for r in src_rows]
             manifests = [dict(r) for r in man_rows]
             default_source = sources[0]["source"] if sources else None
             default_manifest = manifests[0]["manifest_hash"] if manifests else None
             total_games = sum(int(r["games"] or 0) for r in sources)
             total_artifact_games = int(art_games_row["cnt"] or 0) if art_games_row else 0
+            total_upgrade_games = int(upg_games_row["cnt"] or 0) if upg_games_row else 0
 
             return {
                 "project": str(proj_row["name"]) if proj_row else project,
@@ -579,6 +615,7 @@ class MetaAnalyticsEngine:
                 "card_types": [str(r["card_type"]) for r in cat_types],
                 "artifact_domains": [str(r["domain"]) for r in art_domains],
                 "artifact_levels": [int(r["level"]) for r in art_levels if r["level"] is not None],
+                "upgrade_types": [str(r["upgrade_type"]) for r in upg_types_rows],
                 "critic_perspectives": [str(r["critic_perspective"]) for r in persp_rows],
                 "rating_range": {
                     "min": rating_row["min_r"] if rating_row else None,
@@ -586,6 +623,7 @@ class MetaAnalyticsEngine:
                 },
                 "total_games": total_games,
                 "total_artifact_games": total_artifact_games,
+                "total_upgrade_games": total_upgrade_games,
                 "defaults": {
                     "source": default_source,
                     "manifest_hash": default_manifest,
@@ -604,7 +642,9 @@ class MetaAnalyticsEngine:
                 rows = conn.execute(
                     """
                     SELECT mc.card_id, c.card_key, mc.display_name, mc.mana_cost, mc.faction,
-                           mc.card_type, mc.rarity, mc.attack, mc.health, mc.tags_json, mc.text, mc.extra_json
+                           mc.card_type, mc.rarity, mc.attack, mc.health, mc.tags_json, mc.text, mc.extra_json,
+                           mc.is_unique, mc.continual_upgrade, mc.upgrade_type,
+                           mc.upgrade_requirement, mc.upgraded_text
                     FROM meta_card_catalog mc
                     JOIN meta_cards c ON c.id = mc.card_id
                     WHERE mc.project_id = ? AND mc.manifest_hash = ?
@@ -616,6 +656,8 @@ class MetaAnalyticsEngine:
                     """
                     SELECT mc.card_id, c.card_key, mc.display_name, mc.mana_cost, mc.faction,
                            mc.card_type, mc.rarity, mc.attack, mc.health, mc.tags_json, mc.text, mc.extra_json,
+                           mc.is_unique, mc.continual_upgrade, mc.upgrade_type,
+                           mc.upgrade_requirement, mc.upgraded_text,
                            mm.updated_at
                     FROM meta_card_catalog mc
                     JOIN meta_cards c ON c.id = mc.card_id
@@ -643,6 +685,11 @@ class MetaAnalyticsEngine:
                 "tags": json.loads(r["tags_json"] or "[]"),
                 "text": str(r["text"] or ""),
                 "extra": json.loads(r["extra_json"] or "{}"),
+                "is_unique": bool(r["is_unique"]),
+                "continual_upgrade": bool(r["continual_upgrade"]),
+                "upgrade_type": r["upgrade_type"],
+                "upgrade_requirement": str(r["upgrade_requirement"] or ""),
+                "upgraded_text": str(r["upgraded_text"] or ""),
             }
         return catalog
 
@@ -750,6 +797,7 @@ class MetaAnalyticsEngine:
         include_plays: bool = True,
         include_artifacts: bool = True,
         include_artifact_triggers: bool = False,
+        include_upgrades: bool = False,
         progress_started_at: float | None = None,
     ) -> dict[str, Any]:
         clauses = ["g.project_id = ?"]
@@ -826,6 +874,10 @@ class MetaAnalyticsEngine:
                 include_artifact_triggers
                 and has_any_game_arts
                 and conn.execute("SELECT 1 FROM meta_artifact_triggers LIMIT 1").fetchone() is not None
+            )
+            has_any_card_upgrades = (
+                include_upgrades
+                and conn.execute("SELECT 1 FROM meta_card_upgrades LIMIT 1").fetchone() is not None
             )
 
             game_rows = conn.execute(
@@ -959,9 +1011,13 @@ class MetaAnalyticsEngine:
             # aid -> {rounds: round -> [triggers, wins, wpa_sum, wpa_cnt]}
             art_trigger_agg: dict[int, dict[str, Any]] = {}
 
+            # Optional streamed per-card upgrade event aggregates:
+            # cid -> {sources, types, turns, to_levels, self_events, external_events}
+            upgrade_agg: dict[int, dict[str, Any]] = {}
+
             if filtered_gp_ids:
                 gp_play_ctx: dict[int, tuple[float, bool]] = {}
-                if has_any_plays or has_any_art_triggers:
+                if has_any_plays or has_any_art_triggers or has_any_card_upgrades:
                     for g in filtered_games:
                         persp = g[3]
                         use_critic = (
@@ -983,7 +1039,10 @@ class MetaAnalyticsEngine:
                                mulligan_offered, mulligan_kept, drawn_count, played_count,
                                first_turn_played, lane_mask,
                                critic_play_wpa_sum, critic_play_wpa_count,
-                               critic_draw_wpa_sum, critic_draw_wpa_count
+                               critic_draw_wpa_sum, critic_draw_wpa_count,
+                               upgrade_count, max_upgrade_level, first_upgrade_turn,
+                               upgraded_played_count, first_upgraded_play_turn,
+                               critic_upgrade_wpa_sum, critic_upgrade_wpa_count
                         FROM meta_game_cards
                         WHERE game_player_id IN ({ph})
                         """,
@@ -991,6 +1050,71 @@ class MetaAnalyticsEngine:
                     )
                     for row in gc_cur:
                         cards_by_gp[row[0]].append(row[1:])
+
+                    if has_any_card_upgrades:
+                        cu_cur = conn.execute(
+                            f"""
+                            SELECT game_player_id, card_id, turn, from_level, to_level,
+                                   upgrade_type, source, is_self_upgrade,
+                                   win_prob_before, win_prob_after
+                            FROM meta_card_upgrades
+                            WHERE game_player_id IN ({ph})
+                            """,
+                            tuple(chunk),
+                        )
+                        for gp_id, cid, turn_v, _from_l, to_l, u_type, u_src, is_self, wp_b, wp_a in cu_cur:
+                            sc, use_critic = gp_play_ctx[gp_id]
+                            ua = upgrade_agg.get(cid)
+                            if ua is None:
+                                ua = {
+                                    "sources": defaultdict(lambda: [0, 0.0, 0.0, 0]),
+                                    "types": defaultdict(lambda: [0, 0.0, 0.0, 0]),
+                                    "turns": defaultdict(lambda: [0, 0.0, 0.0, 0]),
+                                    "to_levels": defaultdict(lambda: [0, 0.0, 0.0, 0]),
+                                    "self_events": 0,
+                                    "external_events": 0,
+                                }
+                                upgrade_agg[cid] = ua
+                            wpa_val_u: float | None = None
+                            if use_critic and wp_b is not None and wp_a is not None:
+                                wpa_val_u = float(wp_a) - float(wp_b)
+                            if is_self:
+                                ua["self_events"] += 1
+                            else:
+                                ua["external_events"] += 1
+
+                            src_label = str(u_src) if u_src else ("Self" if is_self else (str(u_type) if u_type else "Unknown"))
+                            s_arr = ua["sources"][src_label]
+                            s_arr[0] += 1
+                            s_arr[1] += sc
+                            if wpa_val_u is not None:
+                                s_arr[2] += wpa_val_u
+                                s_arr[3] += 1
+
+                            if u_type:
+                                ty_arr = ua["types"][str(u_type)]
+                                ty_arr[0] += 1
+                                ty_arr[1] += sc
+                                if wpa_val_u is not None:
+                                    ty_arr[2] += wpa_val_u
+                                    ty_arr[3] += 1
+
+                            t_num = int(turn_v or 0)
+                            if t_num > 0:
+                                tb = ua["turns"][min(13, max(1, t_num))]
+                                tb[0] += 1
+                                tb[1] += sc
+                                if wpa_val_u is not None:
+                                    tb[2] += wpa_val_u
+                                    tb[3] += 1
+
+                            lvl_b = min(4, max(1, int(to_l or 1)))
+                            lb = ua["to_levels"][lvl_b]
+                            lb[0] += 1
+                            lb[1] += sc
+                            if wpa_val_u is not None:
+                                lb[2] += wpa_val_u
+                                lb[3] += 1
 
                     if has_any_game_arts:
                         ga_cur = conn.execute(
@@ -1038,13 +1162,15 @@ class MetaAnalyticsEngine:
                         cp_cur = conn.execute(
                             f"""
                             SELECT game_player_id, card_id, turn, lane, lane_context,
-                                   win_prob_before, win_prob_after
+                                   win_prob_before, win_prob_after, upgrade_level
                             FROM meta_card_plays
                             WHERE game_player_id IN ({ph})
                             """,
                             tuple(chunk),
                         )
-                        for gp_id, cid, turn_v, lane_v, lctx, wp_b, wp_a in cp_cur:
+                        # Track distinct (gp_id, cid, tier) seen in this chunk (gp_ids are disjoint across chunks!)
+                        seen_gp_cid_tier: set[tuple[int, int, int]] = set()
+                        for gp_id, cid, turn_v, lane_v, lctx, wp_b, wp_a, upg_lvl_v in cp_cur:
                             sc, use_critic = gp_play_ctx[gp_id]
                             pa = play_agg.get(cid)
                             if pa is None:
@@ -1053,6 +1179,8 @@ class MetaAnalyticsEngine:
                                     "global_plays": [0, 0.0, 0.0, 0],
                                     "lane_contexts": defaultdict(lambda: [0, 0.0, 0.0, 0]),
                                     "turns": defaultdict(lambda: [0, 0.0, 0.0, 0]),
+                                    # tier (0..4) -> [plays, wins_by_play, wpa_sum, wpa_cnt, turn_sum, games, wins_by_game]
+                                    "upgrade_tiers": defaultdict(lambda: [0, 0.0, 0.0, 0, 0, 0, 0.0]),
                                     "all_plays_turn_sum": 0,
                                     "all_plays_count": 0,
                                 }
@@ -1065,6 +1193,20 @@ class MetaAnalyticsEngine:
                             wpa_val: float | None = None
                             if use_critic and wp_b is not None and wp_a is not None:
                                 wpa_val = float(wp_a) - float(wp_b)
+
+                            tier_b = min(4, max(0, int(upg_lvl_v or 0)))
+                            ut = pa["upgrade_tiers"][tier_b]
+                            ut[0] += 1
+                            ut[1] += sc
+                            if wpa_val is not None:
+                                ut[2] += wpa_val
+                                ut[3] += 1
+                            ut[4] += turn
+                            gt_key = (gp_id, cid, tier_b)
+                            if gt_key not in seen_gp_cid_tier:
+                                seen_gp_cid_tier.add(gt_key)
+                                ut[5] += 1
+                                ut[6] += sc
 
                             tb = pa["turns"][t_bucket]
                             tb[0] += 1
@@ -1129,6 +1271,7 @@ class MetaAnalyticsEngine:
             "play_agg": play_agg,
             "artifacts_by_gp": artifacts_by_gp,
             "art_trigger_agg": art_trigger_agg,
+            "upgrade_agg": upgrade_agg,
             "perspectives": perspectives,
             "selected_perspective": selected_perspective,
             "num_lanes": num_lanes,
@@ -1423,6 +1566,156 @@ class MetaAnalyticsEngine:
                         art_un_out[aid] = val
 
         return card_out, art_eq_out, art_un_out
+
+    @staticmethod
+    def _compute_ridge_upgrade_impact(
+        games: list[tuple[Any, ...]],
+        cards_by_gp: dict[int, list[tuple[Any, ...]]],
+        card_ids: list[int],
+        artifacts_by_gp: dict[int, list[tuple[Any, ...]]],
+        artifact_ids: list[int],
+        upgradeable_card_ids: list[int],
+    ) -> dict[int, float]:
+        """Estimate marginal Ridge beta for upgrading each card, controlling for cards drawn, artifacts, rating, and seat."""
+        if len(games) < 5 or not upgradeable_card_ids:
+            return {}
+        cid_to_col = {cid: idx for idx, cid in enumerate(card_ids)}
+        aid_to_col = {aid: idx for idx, aid in enumerate(artifact_ids)}
+        ucid_to_col = {cid: idx for idx, cid in enumerate(upgradeable_card_ids)}
+        n_cards = len(card_ids)
+        n_arts = len(artifact_ids)
+        n_upgs = len(upgradeable_card_ids)
+        art_off = 2 + n_cards
+        upg_off = art_off + n_arts
+        n_cols = upg_off + n_upgs
+
+        batch_cap = 4096
+        x_buf = np.zeros((batch_cap, n_cols), dtype=np.float64)
+        y_buf = np.zeros(batch_cap, dtype=np.float64)
+        xtx = np.zeros((n_cols, n_cols), dtype=np.float64)
+        xty = np.zeros(n_cols, dtype=np.float64)
+        row_idx = 0
+        total_rows = 0
+
+        def _flush() -> None:
+            nonlocal row_idx, xtx, xty
+            if row_idx == 0:
+                return
+            xc = x_buf[:row_idx]
+            yc = y_buf[:row_idx]
+            xtx += xc.T @ xc
+            xty += xc.T @ yc
+            xc.fill(0.0)
+            row_idx = 0
+
+        for g in games:
+            players = g[5]
+            k = len(players)
+            if k == 2:
+                p0, p1 = players[0], players[1]
+                r = row_idx
+                x_buf[r, 0] = 1.0
+                if p0[4] is not None and p1[4] is not None:
+                    x_buf[r, 1] = (p0[4] - p1[4]) / 400.0
+                for gc in cards_by_gp.get(p0[0], ()):
+                    if gc[5] > 0:
+                        col = cid_to_col.get(gc[0])
+                        if col is not None:
+                            x_buf[r, 2 + col] += 1.0
+                    if (len(gc) > 16 and (gc[14] > 0 or gc[16] > 0)):
+                        ucol = ucid_to_col.get(gc[0])
+                        if ucol is not None:
+                            x_buf[r, upg_off + ucol] += 1.0
+                for gc in cards_by_gp.get(p1[0], ()):
+                    if gc[5] > 0:
+                        col = cid_to_col.get(gc[0])
+                        if col is not None:
+                            x_buf[r, 2 + col] -= 1.0
+                    if (len(gc) > 16 and (gc[14] > 0 or gc[16] > 0)):
+                        ucol = ucid_to_col.get(gc[0])
+                        if ucol is not None:
+                            x_buf[r, upg_off + ucol] -= 1.0
+                if n_arts > 0:
+                    for ga in artifacts_by_gp.get(p0[0], ()):
+                        acol = aid_to_col.get(ga[0])
+                        if acol is not None:
+                            x_buf[r, art_off + acol] += 1.0
+                    for ga in artifacts_by_gp.get(p1[0], ()):
+                        acol = aid_to_col.get(ga[0])
+                        if acol is not None:
+                            x_buf[r, art_off + acol] -= 1.0
+                y_buf[r] = p0[8] - 0.5
+                row_idx += 1
+                total_rows += 1
+                if row_idx >= batch_cap:
+                    _flush()
+            elif k > 2:
+                mean_score = sum(p[8] for p in players) / k
+                rated = [p[4] for p in players if p[4] is not None]
+                mean_rating = sum(rated) / len(rated) if rated else None
+                inv_k = 1.0 / k
+
+                mean_drawn: dict[int, float] = defaultdict(float)
+                mean_art: dict[int, float] = defaultdict(float)
+                mean_upg: dict[int, float] = defaultdict(float)
+                for p in players:
+                    for gc in cards_by_gp.get(p[0], ()):
+                        if gc[5] > 0:
+                            mean_drawn[gc[0]] += inv_k
+                        if len(gc) > 16 and (gc[14] > 0 or gc[16] > 0):
+                            mean_upg[gc[0]] += inv_k
+                    if n_arts > 0:
+                        for ga in artifacts_by_gp.get(p[0], ()):
+                            mean_art[ga[0]] += inv_k
+
+                for p in players:
+                    r = row_idx
+                    x_buf[r, 0] = 1.0 if p[1] == 0 else 0.0
+                    if mean_rating is not None and p[4] is not None:
+                        x_buf[r, 1] = (p[4] - mean_rating) / 400.0
+                    p_cards = cards_by_gp.get(p[0], ())
+                    p_drawn = {gc[0] for gc in p_cards if gc[5] > 0}
+                    p_upg = {gc[0] for gc in p_cards if len(gc) > 16 and (gc[14] > 0 or gc[16] > 0)}
+                    for cid, avg_d in mean_drawn.items():
+                        col = cid_to_col.get(cid)
+                        if col is not None:
+                            x_buf[r, 2 + col] = (1.0 if cid in p_drawn else 0.0) - avg_d
+                    if n_arts > 0:
+                        p_eq = {ga[0] for ga in artifacts_by_gp.get(p[0], ())}
+                        for aid, avg_a in mean_art.items():
+                            acol = aid_to_col.get(aid)
+                            if acol is not None:
+                                x_buf[r, art_off + acol] = (1.0 if aid in p_eq else 0.0) - avg_a
+                    for cid, avg_u in mean_upg.items():
+                        ucol = ucid_to_col.get(cid)
+                        if ucol is not None:
+                            x_buf[r, upg_off + ucol] = (1.0 if cid in p_upg else 0.0) - avg_u
+                    y_buf[r] = p[8] - mean_score
+                    row_idx += 1
+                    total_rows += 1
+                    if row_idx >= batch_cap:
+                        _flush()
+
+        _flush()
+        if total_rows < 5:
+            return {}
+
+        reg = np.zeros(n_cols, dtype=np.float64)
+        reg[0] = 1e-4
+        reg[1] = 1e-4
+        reg[2:] = _RIDGE_LAMBDA
+        xtx += np.diag(reg)
+        try:
+            beta = np.linalg.solve(xtx, xty)
+        except np.linalg.LinAlgError:
+            beta, *_ = np.linalg.lstsq(xtx, xty, rcond=None)
+
+        out: dict[int, float] = {}
+        for cid, col in ucid_to_col.items():
+            val = float(beta[upg_off + col])
+            if math.isfinite(val):
+                out[cid] = val
+        return out
 
     @staticmethod
     def _compute_card_artifact_synergies(
@@ -1884,6 +2177,15 @@ class MetaAnalyticsEngine:
                     "critic_perspective": flt.critic_perspective,
                 },
                 "cards": [],
+                "upgrades": [],
+                "upgrades_kpis": {
+                    "games": 0,
+                    "upgrade_games": 0,
+                    "cards_with_upgrades": 0,
+                    "avg_upgrades_per_game": 0.0,
+                    "avg_wasted_rate": None,
+                    "critic_upgrade_coverage_pct": 0.0,
+                },
                 "synergies": {"played": [], "same_lane": [], "deck": [], "counters": []},
                 "_internal": None,
             }
@@ -1911,11 +2213,13 @@ class MetaAnalyticsEngine:
             include_plays=True,
             include_artifacts=True,
             include_artifact_triggers=True,
+            include_upgrades=True,
             progress_started_at=started_at,
         )
         games = ds["games"]
         cards_by_gp = ds["cards_by_gp"]
         play_agg = ds["play_agg"]
+        upgrade_agg = ds.get("upgrade_agg") or {}
         id_to_key = ds["id_to_key"]
         catalog = ds["catalog"]
         selected_persp = ds["selected_perspective"]
@@ -1949,6 +2253,15 @@ class MetaAnalyticsEngine:
                     "critic_perspective": selected_persp,
                 },
                 "cards": [],
+                "upgrades": [],
+                "upgrades_kpis": {
+                    "games": 0,
+                    "upgrade_games": 0,
+                    "cards_with_upgrades": 0,
+                    "avg_upgrades_per_game": 0.0,
+                    "avg_wasted_rate": None,
+                    "critic_upgrade_coverage_pct": 0.0,
+                },
                 "synergies": {"played": [], "same_lane": [], "deck": [], "counters": []},
                 "_internal": None,
             }
@@ -2024,13 +2337,40 @@ class MetaAnalyticsEngine:
                     "lane_contexts": defaultdict(lambda: [0, 0.0, 0.0, 0]),
                     # Turn curve: bucket (1..13) -> [plays, wins, wpa_sum, wpa_cnt]
                     "turns": defaultdict(lambda: [0, 0.0, 0.0, 0]),
+                    "upgrade_tiers": defaultdict(lambda: [0, 0.0, 0.0, 0, 0, 0, 0.0]),
                     "all_plays_turn_sum": 0,
                     "all_plays_count": 0,
+                    # Upgrade accumulators
+                    "games_upgraded": 0,
+                    "games_upgraded_wins": 0.0,
+                    "games_played_upgraded": 0,
+                    "games_played_upgraded_wins": 0.0,
+                    "games_played_base_only": 0,
+                    "games_played_base_only_wins": 0.0,
+                    "games_upgraded_not_played": 0,
+                    "games_upgraded_not_played_wins": 0.0,
+                    "nm_upg_played_games": 0,
+                    "nm_upg_played_wins": 0.0,
+                    "nm_base_played_games": 0,
+                    "nm_base_played_wins": 0.0,
+                    "total_upgrade_events": 0,
+                    "total_upgraded_plays": 0,
+                    "max_upgrade_level_sum": 0,
+                    "max_upgrade_level_seen": 0,
+                    "upgrade_turns": [],
+                    "upgrade_lag_sum": 0,
+                    "upgrade_lag_cnt": 0,
+                    "survival_upg_obs": [],
+                    "critic_upgrade_sum": 0.0,
+                    "critic_upgrade_cnt": 0,
                 }
                 stats[cid] = st
             return st
 
         critic_games_count = 0
+        upgrade_games_count = 0
+        critic_upgrade_games_count = 0
+        total_upgrade_events_global = 0
         exclude_mirrors = flt.exclude_mirrors
         empty_set: set[int] = set()
 
@@ -2043,6 +2383,8 @@ class MetaAnalyticsEngine:
                 or str(persp) == selected_persp
             )
             game_has_critic = False
+            game_has_upgrade = False
+            game_has_critic_upgrade = False
             players = g[5]
 
             # Precompute 1v1 mirror sets for this game
@@ -2054,6 +2396,7 @@ class MetaAnalyticsEngine:
                 both_drawn: set[int] = set()
                 both_played: set[int] = set()
                 both_oh: set[int] = set()
+                both_upgraded_played: set[int] = set()
                 for gc1 in c1_list:
                     cid = gc1[0]
                     gc0 = c0_map.get(cid)
@@ -2065,11 +2408,14 @@ class MetaAnalyticsEngine:
                             both_played.add(cid)
                         if gc0[2] > 0 and gc1[2] > 0:
                             both_oh.add(cid)
+                        if len(gc0) > 16 and len(gc1) > 16 and gc0[16] > 0 and gc1[16] > 0:
+                            both_upgraded_played.add(cid)
             else:
                 both_in_deck = empty_set
                 both_drawn = empty_set
                 both_played = empty_set
                 both_oh = empty_set
+                both_upgraded_played = empty_set
 
             for p in players:
                 gp_id = p[0]
@@ -2091,6 +2437,13 @@ class MetaAnalyticsEngine:
                     cp_cnt,
                     cd_sum,
                     cd_cnt,
+                    upg_cnt,
+                    max_upg_lvl,
+                    first_upg_turn,
+                    upg_played_c,
+                    first_upg_play_turn,
+                    cu_sum,
+                    cu_cnt,
                 ) in cards_by_gp.get(gp_id, ()):
                     st = _card_acc(cid)
                     st["games_in_deck"] += 1
@@ -2177,9 +2530,66 @@ class MetaAnalyticsEngine:
                             st["critic_draw_sum"] += float(cd_sum)
                             st["critic_draw_cnt"] += cd_c_i
                             game_has_critic = True
+                        cu_c_i = int(cu_cnt or 0)
+                        if cu_c_i > 0 and cu_sum is not None:
+                            st["critic_upgrade_sum"] += float(cu_sum)
+                            st["critic_upgrade_cnt"] += cu_c_i
+                            game_has_critic = True
+                            game_has_critic_upgrade = True
+
+                    # Per-card upgrade accumulation
+                    upg_cnt_i = int(upg_cnt or 0)
+                    max_upg_i = int(max_upg_lvl or 0)
+                    upg_played_i = int(upg_played_c or 0)
+                    was_upgraded = upg_cnt_i > 0 or max_upg_i > 0 or upg_played_i > 0
+                    if was_upgraded:
+                        game_has_upgrade = True
+                        st["games_upgraded"] += 1
+                        st["games_upgraded_wins"] += sc
+                        eff_ev_cnt = max(upg_cnt_i, 1)
+                        st["total_upgrade_events"] += eff_ev_cnt
+                        total_upgrade_events_global += eff_ev_cnt
+                        st["total_upgraded_plays"] += upg_played_i
+                        eff_max_lvl = max(max_upg_i, 1)
+                        st["max_upgrade_level_sum"] += eff_max_lvl
+                        if eff_max_lvl > st["max_upgrade_level_seen"]:
+                            st["max_upgrade_level_seen"] = eff_max_lvl
+                        if first_upg_turn is not None and int(first_upg_turn) > 0:
+                            st["upgrade_turns"].append(int(first_upg_turn))
+                            if (
+                                first_upg_play_turn is not None
+                                and int(first_upg_play_turn) >= int(first_upg_turn)
+                            ):
+                                st["upgrade_lag_sum"] += int(first_upg_play_turn) - int(first_upg_turn)
+                                st["upgrade_lag_cnt"] += 1
+                        if upg_played_i == 0:
+                            st["games_upgraded_not_played"] += 1
+                            st["games_upgraded_not_played_wins"] += sc
+
+                    if played:
+                        nm_upg_ok = (not exclude_mirrors) or (cid not in both_upgraded_played)
+                        nm_base_ok = (not exclude_mirrors) or (cid not in both_played)
+                        if upg_played_i > 0:
+                            st["games_played_upgraded"] += 1
+                            st["games_played_upgraded_wins"] += sc
+                            if nm_upg_ok:
+                                st["nm_upg_played_games"] += 1
+                                st["nm_upg_played_wins"] += sc
+                            st["survival_upg_obs"].append((rounds_v, True, sc, nm_upg_ok))
+                        else:
+                            st["games_played_base_only"] += 1
+                            st["games_played_base_only_wins"] += sc
+                            if nm_base_ok:
+                                st["nm_base_played_games"] += 1
+                                st["nm_base_played_wins"] += sc
+                            st["survival_upg_obs"].append((rounds_v, False, sc, nm_base_ok))
 
             if game_has_critic:
                 critic_games_count += 1
+            if game_has_upgrade:
+                upgrade_games_count += 1
+            if game_has_critic_upgrade:
+                critic_upgrade_games_count += 1
 
         # Merge streamed play aggregates into per-card stats
         for cid, pa in play_agg.items():
@@ -2188,6 +2598,7 @@ class MetaAnalyticsEngine:
             st["global_plays"] = pa["global_plays"]
             st["lane_contexts"] = pa["lane_contexts"]
             st["turns"] = pa["turns"]
+            st["upgrade_tiers"] = pa["upgrade_tiers"]
             st["all_plays_turn_sum"] = pa["all_plays_turn_sum"]
             st["all_plays_count"] = pa["all_plays_count"]
 
@@ -2211,6 +2622,19 @@ class MetaAnalyticsEngine:
             )
         impact_map, _, _ = self._compute_ridge_impact_joint(
             games, cards_by_gp, all_card_ids, artifacts_by_gp, all_art_ids
+        )
+        upgradeable_card_ids = [
+            cid
+            for cid in all_card_ids
+            if stats[cid]["games_upgraded"] > 0
+            and stats[cid]["games_upgraded"] < stats[cid]["games_in_deck"]
+        ]
+        upgrade_impact_map = (
+            self._compute_ridge_upgrade_impact(
+                games, cards_by_gp, all_card_ids, artifacts_by_gp, all_art_ids, upgradeable_card_ids
+            )
+            if upgradeable_card_ids
+            else {}
         )
 
         card_base_wr = {
@@ -2632,6 +3056,307 @@ class MetaAnalyticsEngine:
             )[:40],
         }
 
+        # Build per-card Upgrade Value records (Dual Upgrade WPA, Survival-Adjusted WPA, Tier Scaling, Normal vs Unique Payoff)
+        upgrades_out: list[dict[str, Any]] = []
+        upgrades_by_id: dict[int, dict[str, Any]] = {}
+        total_wasted_num = 0
+        total_upgraded_den = 0
+
+        for cid in all_card_ids:
+            st = stats[cid]
+            cat = catalog.get(cid)
+            if not self._card_matches_catalog_filter(cat, flt):
+                continue
+            g_upg = st["games_upgraded"]
+            if g_upg <= 0 and not (cat and (cat.get("upgrade_type") or cat.get("upgraded_text") or cat.get("continual_upgrade"))):
+                continue
+
+            ckey = id_to_key.get(cid, str(cid))
+            g_deck = st["games_in_deck"]
+            g_drawn = st["drawn_games"]
+            g_played = st["played_games"]
+            g_pl_upg = st["games_played_upgraded"]
+            g_pl_base = st["games_played_base_only"]
+            g_wasted = st["games_upgraded_not_played"]
+
+            if g_upg > 0:
+                total_wasted_num += g_wasted
+                total_upgraded_den += g_upg
+
+            use_nm = bool(flt.exclude_mirrors)
+            up_n = st["nm_upg_played_games"] if use_nm else g_pl_upg
+            up_w = st["nm_upg_played_wins"] if use_nm else st["games_played_upgraded_wins"]
+            bp_n = st["nm_base_played_games"] if use_nm else g_pl_base
+            bp_w = st["nm_base_played_wins"] if use_nm else st["games_played_base_only_wins"]
+
+            upgraded_played_wr = _safe_div(up_w, up_n)
+            base_only_played_wr = _safe_div(bp_w, bp_n)
+            upgraded_any_wr = _safe_div(st["games_upgraded_wins"], g_upg)
+            wasted_upgrade_wr = _safe_div(st["games_upgraded_not_played_wins"], g_wasted)
+            up_ci_low, up_ci_high = _wilson_ci(up_w, up_n)
+            bp_ci_low, bp_ci_high = _wilson_ci(bp_w, bp_n)
+
+            upgrade_wpa_raw = (
+                (upgraded_played_wr - base_only_played_wr)
+                if (upgraded_played_wr is not None and base_only_played_wr is not None)
+                else None
+            )
+            n_eff_upg = min(up_n, bp_n)
+            upgrade_wpa = (
+                (n_eff_upg / (n_eff_upg + _WPA_SHRINK_K)) * upgrade_wpa_raw
+                if upgrade_wpa_raw is not None
+                else None
+            )
+
+            # Upgrade turn timing & survival-adjusted Upgrade WPA
+            ut_sorted = sorted(st["upgrade_turns"])
+            avg_upg_turn = (sum(ut_sorted) / len(ut_sorted)) if ut_sorted else None
+            median_upg_turn: float | None = None
+            if ut_sorted:
+                mid = len(ut_sorted) // 2
+                median_upg_turn = (
+                    float(ut_sorted[mid])
+                    if len(ut_sorted) % 2 == 1
+                    else 0.5 * (ut_sorted[mid - 1] + ut_sorted[mid])
+                )
+
+            surv_up_n = 0
+            surv_up_w = 0.0
+            surv_bp_n = 0
+            surv_bp_w = 0.0
+            if median_upg_turn is not None and median_upg_turn > 0 and bp_n > 0 and up_n > 0:
+                cutoff = int(math.floor(median_upg_turn))
+                for g_rounds, is_up_pl, sc_obs, nm_ok in st["survival_upg_obs"]:
+                    if g_rounds < cutoff:
+                        continue
+                    if use_nm and not nm_ok:
+                        continue
+                    if is_up_pl:
+                        surv_up_n += 1
+                        surv_up_w += sc_obs
+                    else:
+                        surv_bp_n += 1
+                        surv_bp_w += sc_obs
+            surv_up_wr = _safe_div(surv_up_w, surv_up_n)
+            surv_bp_wr = _safe_div(surv_bp_w, surv_bp_n)
+            surv_wpa_raw = (
+                (surv_up_wr - surv_bp_wr)
+                if (surv_up_wr is not None and surv_bp_wr is not None)
+                else None
+            )
+            n_eff_su = min(surv_up_n, surv_bp_n)
+            survival_upgrade_wpa = (
+                (n_eff_su / (n_eff_su + _WPA_SHRINK_K)) * surv_wpa_raw
+                if surv_wpa_raw is not None
+                else None
+            )
+
+            # Tier-by-tier scaling (0=Base, 1=+1, 2=+2, 3=+3, 4=+4+)
+            ut_map = st["upgrade_tiers"]
+            tot_tier_plays = sum(v[0] for v in ut_map.values())
+            tier_labels = {0: "Base", 1: "+1", 2: "+2", 3: "+3", 4: "+4+"}
+            base_tier_arr = ut_map.get(0)
+            base_tier_wr = (
+                _safe_div(base_tier_arr[6], base_tier_arr[5])
+                if (base_tier_arr and base_tier_arr[5] > 0)
+                else base_only_played_wr
+            )
+            base_tier_games = base_tier_arr[5] if base_tier_arr else bp_n
+            critic_base_play_wpa = (
+                _safe_div(base_tier_arr[2], base_tier_arr[3])
+                if (base_tier_arr and base_tier_arr[3] > 0)
+                else None
+            )
+
+            upg_play_wpa_sum = sum(v[2] for t_k, v in ut_map.items() if t_k >= 1)
+            upg_play_wpa_cnt = sum(v[3] for t_k, v in ut_map.items() if t_k >= 1)
+            critic_upgraded_play_wpa = _safe_div(upg_play_wpa_sum, upg_play_wpa_cnt)
+            critic_play_wpa_delta = (
+                (critic_upgraded_play_wpa - critic_base_play_wpa)
+                if (critic_upgraded_play_wpa is not None and critic_base_play_wpa is not None)
+                else None
+            )
+            critic_upgrade_event_wpa = _safe_div(st["critic_upgrade_sum"], st["critic_upgrade_cnt"])
+
+            tiers_list: list[dict[str, Any]] = []
+            prev_wr: float | None = None
+            prev_games = 0
+            for t_idx in sorted(ut_map.keys()):
+                t_plays, _t_pl_w, t_wpa_s, t_wpa_c, t_turn_s, t_games, t_g_w = ut_map[t_idx]
+                if t_plays <= 0 and t_games <= 0:
+                    continue
+                t_wr = _safe_div(t_g_w, t_games)
+                t_ci_l, t_ci_h = _wilson_ci(t_g_w, t_games)
+                t_critic = _safe_div(t_wpa_s, t_wpa_c)
+                wr_vs_base: float | None = None
+                if t_idx > 0 and t_wr is not None and base_tier_wr is not None:
+                    ne = min(t_games, base_tier_games)
+                    wr_vs_base = (ne / (ne + _WPA_SHRINK_K)) * (t_wr - base_tier_wr)
+                marg_wr: float | None = None
+                if prev_wr is not None and t_wr is not None:
+                    ne_m = min(t_games, prev_games)
+                    marg_wr = (ne_m / (ne_m + _WPA_SHRINK_K)) * (t_wr - prev_wr)
+                critic_vs_base = (
+                    (t_critic - critic_base_play_wpa)
+                    if (t_idx > 0 and t_critic is not None and critic_base_play_wpa is not None)
+                    else None
+                )
+                tiers_list.append(
+                    {
+                        "tier": t_idx,
+                        "label": tier_labels.get(t_idx, f"+{t_idx}"),
+                        "games": t_games,
+                        "plays": t_plays,
+                        "play_share": (t_plays / tot_tier_plays) if tot_tier_plays > 0 else 0.0,
+                        "win_rate": t_wr,
+                        "ci_low": t_ci_l,
+                        "ci_high": t_ci_h,
+                        "wr_vs_base": wr_vs_base,
+                        "marginal_wr_delta": marg_wr,
+                        "critic_play_wpa": t_critic,
+                        "critic_wpa_vs_base": critic_vs_base,
+                        "avg_turn": _safe_div(t_turn_s, t_plays),
+                    }
+                )
+                prev_wr = t_wr
+                prev_games = t_games
+
+            # Upgrade sources & timing curve from meta_card_upgrades
+            ua = upgrade_agg.get(cid)
+            sources_list: list[dict[str, Any]] = []
+            upgrade_turn_curve: list[dict[str, Any]] = []
+            dominant_type: str | None = cat.get("upgrade_type") if cat else None
+            self_share = 0.0
+            if ua:
+                tot_src = sum(v[0] for v in ua["sources"].values())
+                for s_name, (se, sw, sws, swc) in sorted(
+                    ua["sources"].items(), key=lambda kv: -kv[1][0]
+                ):
+                    sources_list.append(
+                        {
+                            "source": s_name,
+                            "events": se,
+                            "share": (se / tot_src) if tot_src > 0 else 0.0,
+                            "win_rate": _safe_div(sw, se),
+                            "critic_upgrade_wpa": _safe_div(sws, swc),
+                        }
+                    )
+                if not dominant_type and ua["types"]:
+                    dominant_type = max(ua["types"].items(), key=lambda kv: kv[1][0])[0]
+                tot_se = ua["self_events"] + ua["external_events"]
+                if tot_se > 0:
+                    self_share = ua["self_events"] / tot_se
+                tot_ut = sum(v[0] for v in ua["turns"].values())
+                for t_num in sorted(ua["turns"].keys()):
+                    ue, uw, uws, uwc = ua["turns"][t_num]
+                    upgrade_turn_curve.append(
+                        {
+                            "turn": t_num,
+                            "label": "T13+" if t_num >= 13 else f"T{t_num}",
+                            "upgrades": ue,
+                            "share": (ue / tot_ut) if tot_ut > 0 else 0.0,
+                            "win_rate": _safe_div(uw, ue),
+                            "critic_upgrade_wpa": _safe_div(uws, uwc),
+                        }
+                    )
+
+            is_unique = bool(cat.get("is_unique")) if cat else False
+            continual = bool(
+                (cat and cat.get("continual_upgrade"))
+                or st["max_upgrade_level_seen"] >= 2
+            )
+            is_self_upgrading = bool(
+                self_share >= 0.5
+                or (dominant_type and dominant_type.lower() == "self")
+            )
+
+            upg_impact = upgrade_impact_map.get(cid)
+            upg_presence = g_upg / total_pg if total_pg > 0 else 0.0
+            upg_war = upg_impact * upg_presence * 100.0 if upg_impact is not None else None
+
+            copies_cashed_in = _safe_div(st["total_upgraded_plays"], g_upg)
+            wasted_rate = _safe_div(g_wasted, g_upg)
+            upg_to_play_lag = _safe_div(st["upgrade_lag_sum"], st["upgrade_lag_cnt"])
+
+            rec = {
+                "card_id": cid,
+                "card_key": ckey,
+                "display_name": cat["display_name"] if cat else ckey,
+                "catalog": cat,
+                "is_unique": is_unique,
+                "continual_upgrade": continual,
+                "upgrade_type": dominant_type,
+                "upgrade_requirement": cat.get("upgrade_requirement") if cat else "",
+                "upgraded_text": cat.get("upgraded_text") if cat else "",
+                "is_self_upgrading": is_self_upgrading,
+                "self_upgrade_share": self_share,
+                "max_upgrade_level_seen": st["max_upgrade_level_seen"],
+                "games_in_deck": g_deck,
+                "games_drawn": g_drawn,
+                "games_played": g_played,
+                "games_upgraded": g_upg,
+                "games_played_upgraded": g_pl_upg,
+                "games_played_base_only": g_pl_base,
+                "games_upgraded_not_played": g_wasted,
+                "upgrade_rate": _safe_div(g_upg, g_deck) or 0.0,
+                "upgrade_rate_when_drawn": _safe_div(g_upg, g_drawn),
+                "upgraded_play_share": _safe_div(st["total_upgraded_plays"], st["total_played_copies"]),
+                "avg_upgrades_per_game": _safe_div(st["total_upgrade_events"], g_upg),
+                "avg_max_tier": _safe_div(st["max_upgrade_level_sum"], g_upg),
+                "copies_cashed_in": copies_cashed_in,
+                "wasted_upgrade_rate": wasted_rate,
+                "avg_upgrade_turn": avg_upg_turn,
+                "median_upgrade_turn": median_upg_turn,
+                "upgrade_to_play_lag": upg_to_play_lag,
+                "upgraded_played_wr": upgraded_played_wr,
+                "upgraded_ci_low": up_ci_low,
+                "upgraded_ci_high": up_ci_high,
+                "base_only_played_wr": base_only_played_wr,
+                "base_ci_low": bp_ci_low,
+                "base_ci_high": bp_ci_high,
+                "upgraded_any_wr": upgraded_any_wr,
+                "wasted_upgrade_wr": wasted_upgrade_wr,
+                "upgrade_wpa": upgrade_wpa,
+                "upgrade_wpa_raw": upgrade_wpa_raw,
+                "survival_upgrade_wpa": survival_upgrade_wpa,
+                "survival_upgrade_wpa_raw": surv_wpa_raw,
+                "survival_eligible_games": surv_up_n + surv_bp_n,
+                "survival_upgraded_games": surv_up_n,
+                "survival_base_games": surv_bp_n,
+                "critic_base_play_wpa": critic_base_play_wpa,
+                "critic_upgraded_play_wpa": critic_upgraded_play_wpa,
+                "critic_play_wpa_delta": critic_play_wpa_delta,
+                "critic_upgrade_event_wpa": critic_upgrade_event_wpa,
+                "critic_upgrade_samples": st["critic_upgrade_cnt"],
+                "upgrade_impact": upg_impact,
+                "upgrade_war": upg_war,
+                "top_source": sources_list[0]["source"] if sources_list else None,
+                "tiers": tiers_list,
+                "sources": sources_list,
+                "upgrade_turn_curve": upgrade_turn_curve,
+            }
+            upgrades_by_id[cid] = rec
+            if g_upg > 0:
+                upgrades_out.append(rec)
+
+        upgrades_out.sort(
+            key=lambda u: (
+                -(u["upgrade_wpa"] if u["upgrade_wpa"] is not None else -1e9),
+                -(u["upgrade_impact"] if u["upgrade_impact"] is not None else -1e9),
+                -u["games_upgraded"],
+                u["card_key"],
+            )
+        )
+        upgrades_kpis = {
+            "games": total_games,
+            "upgrade_games": upgrade_games_count,
+            "cards_with_upgrades": len(upgrades_out),
+            "avg_upgrades_per_game": total_upgrade_events_global / total_pg if total_pg > 0 else 0.0,
+            "avg_wasted_rate": _safe_div(total_wasted_num, total_upgraded_den),
+            "critic_upgrade_coverage_pct": (critic_upgrade_games_count / total_games) * 100.0 if total_games > 0 else 0.0,
+            "critic_perspective": selected_persp,
+        }
+
         return {
             "project": flt.project,
             "project_id": project_id,
@@ -2647,12 +3372,15 @@ class MetaAnalyticsEngine:
                 "available_perspectives": ds["perspectives"],
             },
             "cards": cards_out,
+            "upgrades": upgrades_out,
+            "upgrades_kpis": upgrades_kpis,
             "synergies": global_synergies,
             "_internal": {
                 "stats": stats,
                 "ds": ds,
                 "card_synergies": card_synergies,
                 "cards_by_id": {c["card_id"]: c for c in cards_out},
+                "upgrades_by_id": upgrades_by_id,
             },
         }
 
@@ -2666,6 +3394,7 @@ class MetaAnalyticsEngine:
         ds = internal["ds"]
         stats_map = internal["stats"]
         cards_by_id = internal["cards_by_id"]
+        upgrades_by_id = internal.get("upgrades_by_id") or {}
         card_synergies_map = internal["card_synergies"]
         id_to_key = ds["id_to_key"]
         all_cids = [cid for cid in stats_map.keys() if cid in cards_by_id]
@@ -2784,6 +3513,7 @@ class MetaAnalyticsEngine:
                     key=lambda x: x["lift"],
                     reverse=True,
                 )[:12],
+                "upgrades": upgrades_by_id.get(cid),
                 "top_decks": top_decks,
                 "trend": trends_daily.get(card_key, []),
             }
@@ -2792,9 +3522,9 @@ class MetaAnalyticsEngine:
     def _get_cards_bundle(
         self, flt: MetaFilter, project_id: str | None, wm: int
     ) -> dict[str, Any]:
-        """Compute once and cache all card overview, synergy, trend, and dossier payloads for a slice."""
+        """Compute once and cache all card overview, upgrades, synergy, trend, and dossier payloads for a slice."""
         base_flt = flt.slice_filter()
-        ck = base_flt.canonical_key("cards_bundle_v1", project_id)
+        ck = base_flt.canonical_key("cards_bundle_v2", project_id)
 
         def _compute() -> dict[str, Any]:
             full = self._compute_full_state(base_flt)
@@ -2804,6 +3534,8 @@ class MetaAnalyticsEngine:
                 "project_id": full["project_id"],
                 "kpis": full["kpis"],
                 "cards": full["cards"],
+                "upgrades": full.get("upgrades") or [],
+                "upgrades_kpis": full.get("upgrades_kpis") or {},
                 "synergies": full["synergies"],
                 "card_details": details,
                 "trends_daily": trends_daily,
@@ -2812,6 +3544,45 @@ class MetaAnalyticsEngine:
         res = self._cached_or_compute(ck, project_id, wm, _compute)
         assert res is not None
         return res
+
+    def get_upgrades_overview(self, flt: MetaFilter) -> dict[str, Any]:
+        project_id = self.db.resolve_project_id(flt.project)
+        self._remember_project(flt.project, project_id)
+        wm = self.db.get_meta_watermark(project_id)
+        bundle = self._get_cards_bundle(flt, project_id, wm)
+
+        items = bundle.get("upgrades") or []
+        scope = (flt.upgrade_scope or "").strip().lower()
+        utype = (flt.upgrade_type or "").strip().lower()
+        filtered: list[dict[str, Any]] = []
+        for u in items:
+            if not self._card_matches_catalog_filter(u.get("catalog"), flt):
+                continue
+            if flt.min_games > 0 and u["games_upgraded"] < flt.min_games:
+                continue
+            if utype and str(u.get("upgrade_type") or "").lower() != utype:
+                continue
+            if scope == "normal" and u.get("is_unique"):
+                continue
+            if scope == "unique" and not u.get("is_unique"):
+                continue
+            if scope == "continual" and not u.get("continual_upgrade"):
+                continue
+            if scope == "self" and not u.get("is_self_upgrading"):
+                continue
+            filtered.append(u)
+
+        base_kpis = bundle.get("upgrades_kpis") or {}
+        kpis = {
+            **base_kpis,
+            "cards_with_upgrades": len(filtered),
+        }
+        return {
+            "project": flt.project or bundle["project"],
+            "project_id": bundle["project_id"],
+            "kpis": kpis,
+            "upgrades": filtered,
+        }
 
     def get_overview(self, flt: MetaFilter) -> dict[str, Any]:
         project_id = self.db.resolve_project_id(flt.project)
@@ -3068,7 +3839,20 @@ class MetaAnalyticsEngine:
 
                 catalog_changes: list[dict[str, Any]] = []
                 if meta_a and meta_b:
-                    for field in ("mana_cost", "attack", "health", "faction", "card_type", "rarity", "text"):
+                    for field in (
+                        "mana_cost",
+                        "attack",
+                        "health",
+                        "faction",
+                        "card_type",
+                        "rarity",
+                        "text",
+                        "is_unique",
+                        "continual_upgrade",
+                        "upgrade_type",
+                        "upgrade_requirement",
+                        "upgraded_text",
+                    ):
                         if meta_a.get(field) != meta_b.get(field):
                             catalog_changes.append(
                                 {"field": field, "old": meta_a.get(field), "new": meta_b.get(field)}

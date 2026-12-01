@@ -30,13 +30,20 @@ export function QuadrantChart({
   const metricLabel = useMemo(() => {
     if (yMetric === "isolated_impact") return "Est. Impact (β)";
     if (yMetric === "unlock_impact") return "Unlock Impact (β)";
+    if (yMetric === "upgrade_impact") return "Upgrade Impact (β)";
     if (yMetric === "meta_war") return "Meta WAR";
+    if (yMetric === "upgrade_war") return "Upgrade WAR";
     if (yMetric === "gih_wr") return "GIH Win Rate";
     if (yMetric === "equipped_wr") return "Equipped Win Rate";
     if (yMetric === "unlocked_wr") return "Unlocked Win Rate";
+    if (yMetric === "upgraded_played_wr") return "Upgraded Play WR";
     if (yMetric === "unlock_wpa") return "Unlock WPA";
     if (yMetric === "survival_unlock_wpa") return "Surv-Adj Unlock WPA";
     if (yMetric === "critic_unlock_wpa") return "Critic Unlock WPA";
+    if (yMetric === "upgrade_wpa") return "Upgrade WPA";
+    if (yMetric === "survival_upgrade_wpa") return "Surv-Adj Upgrade WPA";
+    if (yMetric === "critic_play_wpa_delta") return "Critic Play WPA Δ";
+    if (yMetric === "critic_upgrade_event_wpa") return "Critic Upgrade WPA";
     return "Drawn WPA (IWD)";
   }, [yMetric]);
 
@@ -44,18 +51,26 @@ export function QuadrantChart({
     if (xMetric === "draw_to_play_rate") return "Draw → Play Rate";
     if (xMetric === "pick_rate") return "Artifact Pick Rate";
     if (xMetric === "unlock_rate") return "Artifact Unlock Rate";
+    if (xMetric === "upgrade_rate") return "Card Upgrade Rate";
+    if (xMetric === "upgraded_play_share") return "Upgraded Play Share";
     return "Deck Inclusion Rate";
   }, [xMetric]);
 
   const xShortLabel = useMemo(() => {
     if (xMetric === "pick_rate") return "Pick";
     if (xMetric === "unlock_rate") return "Unlock";
+    if (xMetric === "upgrade_rate") return "Upgrade";
+    if (xMetric === "upgraded_play_share") return "Upg Play";
     if (xMetric === "draw_to_play_rate") return "Play";
     return "Inclusion";
   }, [xMetric]);
 
+  const isWarMetric = yMetric === "meta_war" || yMetric === "upgrade_war";
   const baselineY =
-    yMetric === "gih_wr" || yMetric === "equipped_wr" || yMetric === "unlocked_wr"
+    yMetric === "gih_wr" ||
+    yMetric === "equipped_wr" ||
+    yMetric === "unlocked_wr" ||
+    yMetric === "upgraded_played_wr"
       ? 0.5
       : 0.0;
 
@@ -67,7 +82,7 @@ export function QuadrantChart({
         label: c.display_name || c[itemKeyField] || c.card_key || c.artifact_key,
         x: Number(c[xMetric]),
         y: Number(c[yMetric]),
-        n: Number(c.games_drawn || c.games_equipped || c.games_in_deck || 0),
+        n: Number(c.games_upgraded || c.games_drawn || c.games_equipped || c.games_in_deck || 0),
       }));
   }, [cards, xMetric, yMetric, itemKeyField]);
 
@@ -123,7 +138,7 @@ export function QuadrantChart({
       }
 
       const maxAbsDev = Math.max(
-        yMetric === "meta_war" ? 2.0 : 0.04,
+        isWarMetric ? 2.0 : 0.04,
         ...ys.map((y) => Math.abs(y - baselineY))
       );
       const minY = baselineY - maxAbsDev * 1.18;
@@ -147,7 +162,7 @@ export function QuadrantChart({
         ctx.font = "10.5px ui-monospace, monospace";
         ctx.textAlign = "right";
         const lbl =
-          yMetric === "meta_war"
+          isWarMetric
             ? valY.toFixed(1)
             : `${(valY * 100).toFixed(1)}%`;
         ctx.fillText(lbl, padL - 6, gy + 3.5);
@@ -209,9 +224,9 @@ export function QuadrantChart({
         const r = 4.5 + 4.5 * Math.sqrt(p.n / maxN);
         const diff = p.y - baselineY;
         const fill =
-          diff > (yMetric === "meta_war" ? 0.3 : 0.01)
+          diff > (isWarMetric ? 0.3 : 0.01)
             ? okCol
-            : diff < -(yMetric === "meta_war" ? 0.3 : 0.01)
+            : diff < -(isWarMetric ? 0.3 : 0.01)
               ? dangerCol
               : accentCol;
 
@@ -287,7 +302,7 @@ export function QuadrantChart({
               <div style="font-weight:700;">${hoverInfo.label}</div>
               <div class="mono" style="font-size:11px;">
                 ${xShortLabel}: ${(hoverInfo.x * 100).toFixed(1)}% · ${metricLabel}:
-                ${yMetric === "meta_war"
+                ${isWarMetric
                   ? hoverInfo.y.toFixed(2)
                   : `${(hoverInfo.y * 100).toFixed(1)}%`}
               </div>

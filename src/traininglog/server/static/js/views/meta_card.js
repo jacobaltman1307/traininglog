@@ -110,8 +110,25 @@ export function MetaCardView({
     };
   }, [detail]);
 
+  const upgradeTurnChart = useMemo(() => {
+    const uc = detail?.upgrades?.upgrade_turn_curve || [];
+    if (uc.length === 0) return { runList: [], seriesMap: {} };
+    const xs = uc.map((t) => Number(t.turn));
+    return {
+      runList: [
+        { id: "wr", name: "Win Rate %" },
+        { id: "share", name: "Upgrade Share %" },
+      ],
+      seriesMap: {
+        wr: { x: xs, y: uc.map((t) => (t.win_rate != null ? t.win_rate * 100 : null)) },
+        share: { x: xs, y: uc.map((t) => (t.share != null ? t.share * 100 : 0)) },
+      },
+    };
+  }, [detail]);
+
   const card = detail?.card;
   const cat = card?.catalog;
+  const upg = detail?.upgrades;
   const funnel = detail?.funnel;
   const lanePref = card?.lane_preference;
   const seat = detail?.seat_split;
@@ -168,9 +185,23 @@ export function MetaCardView({
                         ${cat.attack != null || cat.health != null
                           ? html`<span class="pill ok mono">${cat.attack ?? "—"} / ${cat.health ?? "—"}</span>`
                           : null}
+                        ${cat.is_unique
+                          ? html`<span class="pill warning" title="Unique card: only 1 copy upgraded at a time">Unique (1-Copy Upgrade)</span>`
+                          : upg && upg.games_upgraded > 0
+                            ? html`<span class="pill" title="Normal card: upgrades apply to every copy you own for the game">Normal (All Copies)</span>`
+                            : null}
+                        ${cat.continual_upgrade || (upg && upg.continual_upgrade)
+                          ? html`<span class="pill accent">Continual Upgrade</span>`
+                          : null}
+                        ${cat.upgrade_type
+                          ? html`<span class="pill">Upgrade: ${cat.upgrade_type}${cat.upgrade_requirement ? ` · ${cat.upgrade_requirement}` : ""}</span>`
+                          : null}
                         ${(cat.tags || []).map((t) => html`<span class="pill">#${t}</span>`)}
                       </div>
                       ${cat.text ? html`<div style="font-size:13px;">${cat.text}</div>` : null}
+                      ${cat.upgraded_text
+                        ? html`<div class="muted" style="font-size:12.5px;"><strong>Upgraded:</strong> ${cat.upgraded_text}</div>`
+                        : null}
                     </div>
                   `
                 : null}
@@ -291,6 +322,215 @@ export function MetaCardView({
                   </div>
                 </div>
               </div>
+
+              ${upg && upg.games_upgraded > 0
+                ? html`
+                    <div class="card stack" style="gap:12px;">
+                      <div class="space-between" style="flex-wrap:wrap; gap:8px;">
+                        <div>
+                          <strong>Upgrade Value & Tier Scaling Breakdown</strong>
+                          <div class="muted" style="font-size:11.5px;">
+                            ${upg.is_unique
+                              ? "Unique card — upgrades 1 copy at a time"
+                              : "Normal card — upgrading applies to all copies you own for the rest of the game"}
+                            ${upg.continual_upgrade ? ` · Continual scaling (observed up to +${upg.max_upgrade_level_seen})` : ""}
+                          </div>
+                        </div>
+                        <div class="row" style="gap:6px;">
+                          ${upg.upgrade_type ? html`<span class="pill accent">${upg.upgrade_type}</span>` : null}
+                          ${upg.is_self_upgrading ? html`<span class="pill ok">Self-Upgrading</span>` : null}
+                        </div>
+                      </div>
+
+                      <div class="metrics-grid">
+                        <div class="stat-box">
+                          <div class="stat-label">Upgrade Rate</div>
+                          <div class="stat-val mono">${formatPct(upg.upgrade_rate)}</div>
+                          <div class="muted mono" style="font-size:10.5px;">
+                            ${upg.games_upgraded}g · ${upg.avg_upgrade_turn != null ? `Avg T${upg.avg_upgrade_turn.toFixed(1)}` : "—"}
+                            ${upg.avg_upgrades_per_game != null ? ` · ${upg.avg_upgrades_per_game.toFixed(2)}x/g` : ""}
+                          </div>
+                        </div>
+                        <div class="stat-box">
+                          <div class="stat-label">Upgrade WPA (Play)</div>
+                          <div class="stat-val mono" style=${signedStyle(upg.upgrade_wpa)}>
+                            ${formatSignedPct(upg.upgrade_wpa)}
+                          </div>
+                          <div class="muted mono" style="font-size:10.5px;">
+                            ${formatPct(upg.base_only_played_wr)} → ${formatPct(upg.upgraded_played_wr)} (Raw ${formatSignedPct(upg.upgrade_wpa_raw)})
+                          </div>
+                        </div>
+                        <div class="stat-box">
+                          <div class="stat-label">Surv-Adj Upgrade WPA</div>
+                          <div class="stat-val mono" style=${signedStyle(upg.survival_upgrade_wpa)}>
+                            ${formatSignedPct(upg.survival_upgrade_wpa)}
+                          </div>
+                          <div class="muted mono" style="font-size:10.5px;">
+                            ${upg.survival_eligible_games > 0
+                              ? `Games ≥ T${Math.floor(upg.median_upgrade_turn || 0)} (${upg.survival_upgraded_games}u vs ${upg.survival_base_games}b)`
+                              : "Need turn timing"}
+                          </div>
+                        </div>
+                        <div class="stat-box">
+                          <div class="stat-label">Critic Play Δ / Event</div>
+                          <div class="stat-val mono" style=${signedStyle(upg.critic_play_wpa_delta ?? upg.critic_upgrade_event_wpa, 0.01)}>
+                            ${upg.critic_play_wpa_delta != null
+                              ? formatSignedPct(upg.critic_play_wpa_delta, 2)
+                              : upg.critic_upgrade_event_wpa != null
+                                ? formatSignedPct(upg.critic_upgrade_event_wpa, 2)
+                                : "—"}
+                          </div>
+                          <div class="muted mono" style="font-size:10.5px;">
+                            ${upg.critic_upgrade_event_wpa != null
+                              ? `Upgrade moment: ${formatSignedPct(upg.critic_upgrade_event_wpa, 2)} (${upg.critic_upgrade_samples})`
+                              : upg.critic_upgraded_play_wpa != null
+                                ? `Base ${formatSignedPct(upg.critic_base_play_wpa, 2)} → Upg ${formatSignedPct(upg.critic_upgraded_play_wpa, 2)}`
+                                : "No critic data"}
+                          </div>
+                        </div>
+                        <div class="stat-box">
+                          <div class="stat-label">Est. Upgrade Impact (β)</div>
+                          <div class="stat-val mono" style=${signedStyle(upg.upgrade_impact)}>
+                            ${formatSignedPct(upg.upgrade_impact)}
+                          </div>
+                          <div class="muted mono" style="font-size:10.5px;">
+                            ${upg.upgrade_war != null
+                              ? `Upgrade WAR: ${upg.upgrade_war > 0 ? "+" : ""}${upg.upgrade_war.toFixed(2)}`
+                              : "Card & artifact adjusted"}
+                          </div>
+                        </div>
+                        <div class="stat-box">
+                          <div class="stat-label">${upg.is_unique ? "Single-Copy Payoff" : "All-Copy Payoff"}</div>
+                          <div class="stat-val mono">
+                            ${upg.copies_cashed_in != null ? `${upg.copies_cashed_in.toFixed(2)}x` : "—"}
+                          </div>
+                          <div class="muted mono" style="font-size:10.5px;">
+                            Wasted: ${formatPct(upg.wasted_upgrade_rate)} (${upg.games_upgraded_not_played}g)
+                            ${upg.upgrade_to_play_lag != null ? ` · Lag +${upg.upgrade_to_play_lag.toFixed(1)}t` : ""}
+                          </div>
+                        </div>
+                      </div>
+
+                      ${(upg.tiers || []).length > 0
+                        ? html`
+                            <div class="table-wrap">
+                              <table>
+                                <thead>
+                                  <tr>
+                                    <th>Upgrade Tier</th>
+                                    <th>Games</th>
+                                    <th>Plays (Share)</th>
+                                    <th>Win Rate</th>
+                                    <th>Δ vs Base</th>
+                                    <th>Step Δ (Prev Tier)</th>
+                                    <th>Critic Play WPA</th>
+                                    <th>Avg Turn</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  ${upg.tiers.map(
+                                    (t) => html`
+                                      <tr>
+                                        <td>
+                                          <span class=${`pill ${t.tier === 0 ? "" : t.tier === 1 ? "ok" : "accent"}`}>
+                                            ${t.label}
+                                          </span>
+                                        </td>
+                                        <td class="mono">${t.games}</td>
+                                        <td class="mono">
+                                          ${t.plays} <span class="muted">(${formatPct(t.play_share)})</span>
+                                        </td>
+                                        <td
+                                          class="mono"
+                                          title=${t.ci_low != null ? `95% CI: ${formatPct(t.ci_low)}–${formatPct(t.ci_high)}` : ""}
+                                        >
+                                          ${formatPct(t.win_rate)}
+                                        </td>
+                                        <td class="mono" style=${signedStyle(t.wr_vs_base, 0.01)}>
+                                          ${t.tier === 0 ? html`<span class="muted">Baseline</span>` : formatSignedPct(t.wr_vs_base)}
+                                        </td>
+                                        <td class="mono" style=${signedStyle(t.marginal_wr_delta, 0.01)}>
+                                          ${t.marginal_wr_delta != null ? formatSignedPct(t.marginal_wr_delta) : html`<span class="muted">—</span>`}
+                                        </td>
+                                        <td class="mono" style=${signedStyle(t.critic_play_wpa, 0.01)}>
+                                          ${formatSignedPct(t.critic_play_wpa, 2)}
+                                          ${t.critic_wpa_vs_base != null
+                                            ? html`<span class="muted" style="font-size:10.5px;"> (${formatSignedPct(t.critic_wpa_vs_base, 2)})</span>`
+                                            : null}
+                                        </td>
+                                        <td class="mono muted">
+                                          ${t.avg_turn != null ? `T${t.avg_turn.toFixed(1)}` : "—"}
+                                        </td>
+                                      </tr>
+                                    `
+                                  )}
+                                </tbody>
+                              </table>
+                            </div>
+                          `
+                        : null}
+
+                      ${(upg.sources || []).length > 0 || upgradeTurnChart.runList.length > 0
+                        ? html`
+                            <div class="grid-2">
+                              ${(upg.sources || []).length > 0
+                                ? html`
+                                    <div class="stack">
+                                      <strong style="font-size:12.5px;">Upgrade Sources</strong>
+                                      <div class="table-wrap">
+                                        <table>
+                                          <thead>
+                                            <tr>
+                                              <th>Source</th>
+                                              <th>Events</th>
+                                              <th>Share</th>
+                                              <th>WR</th>
+                                              <th>Critic WPA</th>
+                                            </tr>
+                                          </thead>
+                                          <tbody>
+                                            ${upg.sources.map(
+                                              (s) => html`
+                                                <tr>
+                                                  <td style="font-weight:600;">${s.source}</td>
+                                                  <td class="mono">${s.events}</td>
+                                                  <td class="mono">${formatPct(s.share)}</td>
+                                                  <td class="mono">${formatPct(s.win_rate)}</td>
+                                                  <td class="mono" style=${signedStyle(s.critic_upgrade_wpa, 0.01)}>
+                                                    ${formatSignedPct(s.critic_upgrade_wpa, 2)}
+                                                  </td>
+                                                </tr>
+                                              `
+                                            )}
+                                          </tbody>
+                                        </table>
+                                      </div>
+                                    </div>
+                                  `
+                                : null}
+
+                              ${upgradeTurnChart.runList.length > 0
+                                ? html`
+                                    <div class="stack">
+                                      <strong style="font-size:12.5px;">Upgrade Timing Curve</strong>
+                                      <${UPlotChart}
+                                        title="Upgrade Share % & Win Rate % by Turn Upgraded"
+                                        seriesMap=${upgradeTurnChart.seriesMap}
+                                        runList=${upgradeTurnChart.runList}
+                                        xAxis="turn"
+                                        smoothing=${0}
+                                        theme=${theme}
+                                        height=${190}
+                                      />
+                                    </div>
+                                  `
+                                : null}
+                            </div>
+                          `
+                        : null}
+                    </div>
+                  `
+                : null}
 
               <div class="card stack">
                 <div class="space-between" style="flex-wrap:wrap; gap:8px;">

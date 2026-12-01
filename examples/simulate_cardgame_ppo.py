@@ -662,24 +662,25 @@ def _simulate_meta_games(
 ) -> None:
     """Populate versioned Card Catalogs and realistic per-game telemetry for the Meta tab."""
     catalog_v1 = [
-        {"card_key": "Firebolt", "display_name": "Firebolt", "mana_cost": 2, "faction": "Dwarven", "card_type": "Spell", "rarity": "Common", "tags": ["burn", "removal"], "text": "Deal 4 damage to a lane unit."},
-        {"card_key": "Iron Shieldbearer", "display_name": "Iron Shieldbearer", "mana_cost": 2, "faction": "Dwarven", "card_type": "Unit", "rarity": "Common", "attack": 2, "health": 5, "tags": ["frontline", "armor"], "text": "Guard. Gains +2 HP on summon."},
-        {"card_key": "Rune Forge", "display_name": "Rune Forge", "mana_cost": 3, "faction": "Dwarven", "card_type": "Artifact", "rarity": "Rare", "tags": ["artifact", "buff"], "text": "Allied units in this lane gain +2/+2."},
-        {"card_key": "Anvil Golem", "display_name": "Anvil Golem", "mana_cost": 5, "faction": "Dwarven", "card_type": "Unit", "rarity": "Epic", "attack": 5, "health": 6, "tags": ["golem", "artifact_synergy"], "text": "Gains +2/+2 if an Artifact is in the same lane."},
-        {"card_key": "Dwarven Cannon", "display_name": "Dwarven Cannon", "mana_cost": 4, "faction": "Dwarven", "card_type": "Unit", "rarity": "Rare", "attack": 4, "health": 3, "tags": ["ranged"], "text": "Deals 2 splash damage on attack."},
-        {"card_key": "Mica Anvil Bringer", "display_name": "Mica, Anvil Bringer", "mana_cost": 6, "faction": "Dwarven", "card_type": "Unit", "rarity": "Legendary", "attack": 6, "health": 6, "tags": ["legendary", "artifact_synergy"], "text": "Summon a copy of your strongest Artifact."},
-        {"card_key": "Sky Valkyrie", "display_name": "Sky Valkyrie", "mana_cost": 3, "faction": "Heaven", "card_type": "Unit", "rarity": "Common", "attack": 3, "health": 3, "tags": ["flying", "tempo"], "text": "Swift. +1/+0 when placed on empty lane."},
-        {"card_key": "Light Cleric", "display_name": "Light Cleric", "mana_cost": 2, "faction": "Heaven", "card_type": "Unit", "rarity": "Common", "attack": 1, "health": 3, "tags": ["healer"], "text": "Restore 2 HP to adjacent ally."},
-        {"card_key": "Storm Caller", "display_name": "Storm Caller", "mana_cost": 4, "faction": "Heaven", "card_type": "Unit", "rarity": "Rare", "attack": 3, "health": 4, "tags": ["spell_power"], "text": "Deal 1 damage to enemy lane on play."},
-        {"card_key": "Astos Blade Unending", "display_name": "Astos, Blade Unending", "mana_cost": 5, "faction": "Heaven", "card_type": "Unit", "rarity": "Legendary", "attack": 5, "health": 4, "tags": ["legendary", "aggro"], "text": "Returns to hand on death once."},
-        {"card_key": "Scoria The Deadshot", "display_name": "Scoria, The Deadshot", "mana_cost": 4, "faction": "Neutral", "card_type": "Unit", "rarity": "Epic", "attack": 4, "health": 3, "tags": ["sniper"], "text": "Bonus +3 damage if placed on flank lane L3."},
-        {"card_key": "Drop The Hammer", "display_name": "Drop The Hammer", "mana_cost": 5, "faction": "Neutral", "card_type": "Spell", "rarity": "Rare", "tags": ["global", "board_clear"], "text": "Deal 3 damage to all enemy units across all lanes."},
+        {"card_key": "Firebolt", "display_name": "Firebolt", "mana_cost": 2, "faction": "Dwarven", "card_type": "Spell", "rarity": "Common", "tags": ["burn", "removal"], "text": "Deal 4 damage to a lane unit.", "is_unique": False, "continual_upgrade": False, "upgrade_type": "Forge", "upgrade_requirement": "Forge in hand", "upgraded_text": "Deal 6 damage to a lane unit."},
+        {"card_key": "Iron Shieldbearer", "display_name": "Iron Shieldbearer", "mana_cost": 2, "faction": "Dwarven", "card_type": "Unit", "rarity": "Common", "attack": 2, "health": 5, "tags": ["frontline", "armor"], "text": "Guard. Gains +2 HP on summon.", "is_unique": False, "continual_upgrade": True, "upgrade_type": "Forge", "upgrade_requirement": "Forge (repeatable)", "upgraded_text": "+1/+2 per Forge tier across all copies."},
+        {"card_key": "Rune Forge", "display_name": "Rune Forge", "mana_cost": 3, "faction": "Dwarven", "card_type": "Artifact", "rarity": "Rare", "tags": ["artifact", "buff"], "text": "Allied units in this lane gain +2/+2.", "is_unique": False, "continual_upgrade": False, "upgrade_type": "Forge", "upgrade_requirement": "Forge in hand", "upgraded_text": "Allied units in this lane gain +3/+3."},
+        {"card_key": "Anvil Golem", "display_name": "Anvil Golem", "mana_cost": 5, "faction": "Dwarven", "card_type": "Unit", "rarity": "Epic", "attack": 5, "health": 6, "tags": ["golem", "artifact_synergy"], "text": "Gains +2/+2 if an Artifact is in the same lane.", "is_unique": False, "continual_upgrade": True, "upgrade_type": "Forge", "upgrade_requirement": "Forge (repeatable)", "upgraded_text": "+2/+2 per Forge tier across all copies."},
+        {"card_key": "Dwarven Cannon", "display_name": "Dwarven Cannon", "mana_cost": 4, "faction": "Dwarven", "card_type": "Unit", "rarity": "Rare", "attack": 4, "health": 3, "tags": ["ranged"], "text": "Deals 2 splash damage on attack.", "is_unique": False, "continual_upgrade": False, "upgrade_type": "Forge", "upgrade_requirement": "Forge in hand", "upgraded_text": "Deals 3 splash damage on attack."},
+        {"card_key": "Mica Anvil Bringer", "display_name": "Mica, Anvil Bringer", "mana_cost": 6, "faction": "Dwarven", "card_type": "Unit", "rarity": "Legendary", "attack": 6, "health": 6, "tags": ["legendary", "artifact_synergy"], "text": "Summon a copy of your strongest Artifact.", "is_unique": True, "continual_upgrade": False, "upgrade_type": "Forge", "upgrade_requirement": "Forge this copy", "upgraded_text": "Summon a copy of your strongest Artifact and gain +2/+2."},
+        {"card_key": "Sky Valkyrie", "display_name": "Sky Valkyrie", "mana_cost": 3, "faction": "Heaven", "card_type": "Unit", "rarity": "Common", "attack": 3, "health": 3, "tags": ["flying", "tempo"], "text": "Swift. +1/+0 when placed on empty lane.", "is_unique": False, "continual_upgrade": False, "upgrade_type": "Ascend", "upgrade_requirement": "Heal 3 HP in a turn", "upgraded_text": "Swift. +2/+1 when placed on empty lane."},
+        {"card_key": "Light Cleric", "display_name": "Light Cleric", "mana_cost": 2, "faction": "Heaven", "card_type": "Unit", "rarity": "Common", "attack": 1, "health": 3, "tags": ["healer"], "text": "Restore 2 HP to adjacent ally.", "is_unique": False, "continual_upgrade": False, "upgrade_type": "Ascend", "upgrade_requirement": "Heal 3 HP in a turn", "upgraded_text": "Restore 4 HP to adjacent allies."},
+        {"card_key": "Storm Caller", "display_name": "Storm Caller", "mana_cost": 4, "faction": "Heaven", "card_type": "Unit", "rarity": "Rare", "attack": 3, "health": 4, "tags": ["spell_power"], "text": "Deal 1 damage to enemy lane on play.", "is_unique": False, "continual_upgrade": True, "upgrade_type": "Self", "upgrade_requirement": "Self-upgrades on play", "upgraded_text": "+1 lane damage per upgrade tier."},
+        {"card_key": "Astos Blade Unending", "display_name": "Astos, Blade Unending", "mana_cost": 5, "faction": "Heaven", "card_type": "Unit", "rarity": "Legendary", "attack": 5, "health": 4, "tags": ["legendary", "aggro"], "text": "Returns to hand on death once.", "is_unique": True, "continual_upgrade": True, "upgrade_type": "Self", "upgrade_requirement": "Upgrades itself on death", "upgraded_text": "+2/+1 each time Astos returns to hand."},
+        {"card_key": "Scoria The Deadshot", "display_name": "Scoria, The Deadshot", "mana_cost": 4, "faction": "Neutral", "card_type": "Unit", "rarity": "Epic", "attack": 4, "health": 3, "tags": ["sniper"], "text": "Bonus +3 damage if placed on flank lane L3.", "is_unique": True, "continual_upgrade": False, "upgrade_type": "Forge", "upgrade_requirement": "Forge this copy", "upgraded_text": "Bonus +5 damage on flank lane L3."},
+        {"card_key": "Drop The Hammer", "display_name": "Drop The Hammer", "mana_cost": 5, "faction": "Neutral", "card_type": "Spell", "rarity": "Rare", "tags": ["global", "board_clear"], "text": "Deal 3 damage to all enemy units across all lanes.", "is_unique": False, "continual_upgrade": False, "upgrade_type": "Forge", "upgrade_requirement": "Forge in hand", "upgraded_text": "Deal 4 damage to all enemy units across all lanes."},
     ]
     catalog_v2 = [dict(c) for c in catalog_v1]
     for c in catalog_v2:
         if c["card_key"] == "Firebolt":
             c["mana_cost"] = 3
             c["text"] = "Deal 3 damage to a lane unit. (Nerfed from 2 mana / 4 dmg)"
+            c["upgraded_text"] = "Deal 5 damage to a lane unit."
         elif c["card_key"] == "Light Cleric":
             c["attack"] = 2
             c["health"] = 4
@@ -858,10 +859,67 @@ def _simulate_meta_games(
             drawn_sets.append(set(drawn_cards))
 
             plays = []
+            upgrades_events = []
             draw_wpas = {}
             strength = (rating - 1600.0) / 350.0 + (0.08 if seat == 0 else -0.08)
             played_cards = rng.sample(drawn_cards, k=max(2, len(drawn_cards) - 1))
             played_set = set(played_cards)
+
+            # Determine card upgrade tiers for this player-game (Normal=all copies, Unique=1 copy, Continual=+1/+2/+3)
+            card_upg_levels: dict[str, int] = {}
+            for ckey in drawn_cards:
+                if ckey in ("Iron Shieldbearer", "Anvil Golem"):
+                    if rng.random() < 0.48:
+                        lvl = rng.choices([1, 2, 3], weights=[0.50, 0.34, 0.16])[0]
+                        card_upg_levels[ckey] = lvl
+                        src = "HeavyHammer" if rng.random() < 0.55 else "Rune Forge"
+                        for step_l in range(1, lvl + 1):
+                            u_turn = min(rounds, 1 + step_l * 2)
+                            upgrades_events.append(
+                                {
+                                    "card": ckey,
+                                    "turn": u_turn,
+                                    "from_level": step_l - 1,
+                                    "to_level": step_l,
+                                    "upgrade_type": "Forge",
+                                    "source": src,
+                                    "win_prob_before": 0.50,
+                                    "win_prob_after": round(0.50 + (0.045 if ckey == "Anvil Golem" else 0.03), 4),
+                                }
+                            )
+                elif ckey in ("Astos Blade Unending", "Storm Caller"):
+                    if rng.random() < 0.42:
+                        lvl = rng.choices([1, 2], weights=[0.65, 0.35])[0]
+                        card_upg_levels[ckey] = lvl
+                        for step_l in range(1, lvl + 1):
+                            upgrades_events.append(
+                                {
+                                    "card": ckey,
+                                    "turn": min(rounds, 3 + step_l * 2),
+                                    "from_level": step_l - 1,
+                                    "to_level": step_l,
+                                    "upgrade_type": "Self",
+                                    "source": "Self",
+                                    "is_self_upgrade": True,
+                                    "win_prob_before": 0.50,
+                                    "win_prob_after": 0.54,
+                                }
+                            )
+                elif rng.random() < 0.28:
+                    card_upg_levels[ckey] = 1
+                    u_type = "Forge" if dname == "Starter_Dwarven" else "Ascend"
+                    upgrades_events.append(
+                        {
+                            "card": ckey,
+                            "turn": min(rounds, rng.randint(2, 5)),
+                            "from_level": 0,
+                            "to_level": 1,
+                            "upgrade_type": u_type,
+                            "source": "HeavyHammer" if u_type == "Forge" else "Light Cleric",
+                            "win_prob_before": 0.50,
+                            "win_prob_after": 0.525,
+                        }
+                    )
 
             # Planted Rune Forge + Anvil Golem same-lane combo
             combo_lane = 1 if ("Rune Forge" in played_set and "Anvil Golem" in played_set and rng.random() < 0.72) else None
@@ -871,6 +929,7 @@ def _simulate_meta_games(
             cur_prob = 0.50 + (0.03 if seat == 0 else -0.03)
             for p_i, ckey in enumerate(played_cards):
                 turn = min(rounds, 1 + p_i + rng.randint(0, 2))
+                upg_lvl = card_upg_levels.get(ckey, 0)
                 if ckey == "Drop The Hammer":
                     lane = None
                     lctx = None
@@ -892,7 +951,18 @@ def _simulate_meta_games(
                     lane = rng.randint(0, 3)
                     lctx = rng.choice(["empty", "opposed", "allied"])
 
-                delta = card_power(ckey, mhash) * 0.12 + rng.uniform(-0.02, 0.03)
+                upg_bonus = 0.0
+                if upg_lvl > 0:
+                    if ckey == "Anvil Golem":
+                        upg_bonus = 0.32 * upg_lvl
+                    elif ckey == "Iron Shieldbearer":
+                        upg_bonus = 0.22 * upg_lvl
+                    elif ckey == "Dwarven Cannon":
+                        upg_bonus = -0.04  # trap upgrade target
+                    else:
+                        upg_bonus = 0.20 * upg_lvl
+
+                delta = (card_power(ckey, mhash) + upg_bonus * 0.5) * 0.12 + rng.uniform(-0.02, 0.03)
                 next_prob = max(0.03, min(0.97, cur_prob + delta))
                 plays.append(
                     {
@@ -900,12 +970,28 @@ def _simulate_meta_games(
                         "turn": turn,
                         "lane": lane,
                         "lane_context": lctx,
+                        "upgrade_level": upg_lvl,
                         "win_prob_before": round(cur_prob, 4),
                         "win_prob_after": round(next_prob, 4),
                     }
                 )
+                # Normal cards cash in a second upgraded copy when upgraded early
+                if upg_lvl > 0 and ckey in ("Iron Shieldbearer", "Firebolt", "Sky Valkyrie") and rng.random() < 0.55:
+                    t2 = min(rounds, turn + 2)
+                    plays.append(
+                        {
+                            "card": ckey,
+                            "turn": t2,
+                            "lane": lane,
+                            "lane_context": lctx,
+                            "upgrade_level": upg_lvl,
+                            "win_prob_before": round(next_prob, 4),
+                            "win_prob_after": round(min(0.97, next_prob + 0.03), 4),
+                        }
+                    )
+                    strength += upg_bonus * 0.4
                 cur_prob = next_prob
-                strength += card_power(ckey, mhash)
+                strength += card_power(ckey, mhash) + upg_bonus
 
             for ckey in drawn_cards:
                 draw_wpas[ckey] = [round(card_power(ckey, mhash) * 0.08 + rng.uniform(-0.01, 0.015), 4)]
@@ -1073,6 +1159,7 @@ def _simulate_meta_games(
                     "drawn": {c: 1 for c in drawn_cards},
                     "draw_wpas": draw_wpas,
                     "plays": plays,
+                    "upgrades": upgrades_events,
                     "artifacts": artifacts_payload,
                 }
             )

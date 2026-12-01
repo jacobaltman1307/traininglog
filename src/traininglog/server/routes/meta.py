@@ -67,6 +67,8 @@ def _build_filter(
     critic_perspective: str | None = None,
     artifact_level: int | None = None,
     domain: str | None = None,
+    upgrade_type: str | None = None,
+    upgrade_scope: str | None = None,
 ) -> MetaFilter:
     return MetaFilter(
         project=project or None,
@@ -91,6 +93,8 @@ def _build_filter(
         critic_perspective=critic_perspective or None,
         artifact_level=artifact_level,
         domain=domain or None,
+        upgrade_type=upgrade_type or None,
+        upgrade_scope=upgrade_scope or None,
     )
 
 
@@ -536,6 +540,147 @@ def export_meta_overview(
         content=buf.getvalue(),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="meta_cards.csv"'},
+    )
+
+
+# ------------------------------------------------------------------
+# Card Upgrade Value Endpoints
+# ------------------------------------------------------------------
+
+
+@router.get("/upgrades/overview")
+def get_meta_upgrades_overview(
+    request: Request,
+    project: str | None = Query(None),
+    source: str | None = Query(None),
+    manifest_hash: str | None = Query(None),
+    mode: str = Query("1v1"),
+    exclude_bots: bool = Query(True),
+    min_rating: float | None = Query(None),
+    max_rating: float | None = Query(None),
+    tier: str | None = Query(None),
+    top_k_agents: int | None = Query(None, ge=1),
+    exclude_mirrors: bool = Query(False),
+    min_games: int = Query(10, ge=0),
+    since_ms: int | None = Query(None),
+    until_ms: int | None = Query(None),
+    faction: str | None = Query(None),
+    card_type: str | None = Query(None),
+    mana_cost_min: int | None = Query(None),
+    mana_cost_max: int | None = Query(None),
+    tag: str | None = Query(None),
+    upgrade_type: str | None = Query(None),
+    upgrade_scope: str | None = Query(None),
+    critic_perspective: str | None = Query(None),
+) -> Response:
+    flt = _build_filter(
+        project=project,
+        source=source,
+        manifest_hash=manifest_hash,
+        mode=mode,
+        exclude_bots=exclude_bots,
+        min_rating=min_rating,
+        max_rating=max_rating,
+        tier=tier,
+        top_k_agents=top_k_agents,
+        exclude_mirrors=exclude_mirrors,
+        min_games=min_games,
+        since_ms=since_ms,
+        until_ms=until_ms,
+        faction=faction,
+        card_type=card_type,
+        mana_cost_min=mana_cost_min,
+        mana_cost_max=mana_cost_max,
+        tag=tag,
+        upgrade_type=upgrade_type,
+        upgrade_scope=upgrade_scope,
+        critic_perspective=critic_perspective,
+    )
+    return _strict_json_response(request.app.state.meta_engine.get_upgrades_overview(flt))
+
+
+@router.get("/upgrades/export")
+def export_meta_upgrades(
+    request: Request,
+    project: str | None = Query(None),
+    source: str | None = Query(None),
+    manifest_hash: str | None = Query(None),
+    mode: str = Query("1v1"),
+    exclude_bots: bool = Query(True),
+    exclude_mirrors: bool = Query(False),
+    min_games: int = Query(10, ge=0),
+    faction: str | None = Query(None),
+    card_type: str | None = Query(None),
+    upgrade_type: str | None = Query(None),
+    upgrade_scope: str | None = Query(None),
+    format: str = Query("csv"),
+) -> Response:
+    flt = _build_filter(
+        project=project,
+        source=source,
+        manifest_hash=manifest_hash,
+        mode=mode,
+        exclude_bots=exclude_bots,
+        exclude_mirrors=exclude_mirrors,
+        min_games=min_games,
+        faction=faction,
+        card_type=card_type,
+        upgrade_type=upgrade_type,
+        upgrade_scope=upgrade_scope,
+    )
+    data = request.app.state.meta_engine.get_upgrades_overview(flt)
+    items = data.get("upgrades") or []
+    fmt = format.strip().lower()
+    if fmt == "json":
+        body = json.dumps(sanitize_json_value(data), allow_nan=False, indent=2)
+        return Response(
+            content=body,
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="meta_upgrades.json"'},
+        )
+
+    buf = io.StringIO()
+    fieldnames = [
+        "card_key",
+        "display_name",
+        "is_unique",
+        "continual_upgrade",
+        "upgrade_type",
+        "is_self_upgrading",
+        "max_upgrade_level_seen",
+        "games_in_deck",
+        "games_upgraded",
+        "games_played_upgraded",
+        "games_played_base_only",
+        "games_upgraded_not_played",
+        "upgrade_rate",
+        "upgraded_play_share",
+        "avg_upgrades_per_game",
+        "avg_max_tier",
+        "copies_cashed_in",
+        "wasted_upgrade_rate",
+        "avg_upgrade_turn",
+        "upgrade_to_play_lag",
+        "upgraded_played_wr",
+        "base_only_played_wr",
+        "upgrade_wpa",
+        "survival_upgrade_wpa",
+        "critic_base_play_wpa",
+        "critic_upgraded_play_wpa",
+        "critic_play_wpa_delta",
+        "critic_upgrade_event_wpa",
+        "upgrade_impact",
+        "upgrade_war",
+        "top_source",
+    ]
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    for u in items:
+        writer.writerow({k: u.get(k) for k in fieldnames})
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="meta_upgrades.csv"'},
     )
 
 

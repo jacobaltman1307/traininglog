@@ -553,6 +553,11 @@ class Database:
                         tags_json TEXT NOT NULL DEFAULT '[]',
                         text TEXT NOT NULL DEFAULT '',
                         extra_json TEXT NOT NULL DEFAULT '{}',
+                        is_unique INTEGER NOT NULL DEFAULT 0,
+                        continual_upgrade INTEGER NOT NULL DEFAULT 0,
+                        upgrade_type TEXT,
+                        upgrade_requirement TEXT NOT NULL DEFAULT '',
+                        upgraded_text TEXT NOT NULL DEFAULT '',
                         PRIMARY KEY (project_id, manifest_hash, card_id)
                     );
 
@@ -608,6 +613,13 @@ class Database:
                         critic_play_wpa_count INTEGER NOT NULL DEFAULT 0,
                         critic_draw_wpa_sum REAL,
                         critic_draw_wpa_count INTEGER NOT NULL DEFAULT 0,
+                        upgrade_count INTEGER NOT NULL DEFAULT 0,
+                        max_upgrade_level INTEGER NOT NULL DEFAULT 0,
+                        first_upgrade_turn INTEGER,
+                        upgraded_played_count INTEGER NOT NULL DEFAULT 0,
+                        first_upgraded_play_turn INTEGER,
+                        critic_upgrade_wpa_sum REAL,
+                        critic_upgrade_wpa_count INTEGER NOT NULL DEFAULT 0,
                         PRIMARY KEY (game_player_id, card_id)
                     );
 
@@ -618,6 +630,21 @@ class Database:
                         turn INTEGER NOT NULL,
                         lane INTEGER,
                         lane_context TEXT,
+                        win_prob_before REAL,
+                        win_prob_after REAL,
+                        upgrade_level INTEGER NOT NULL DEFAULT 0
+                    );
+
+                    CREATE TABLE IF NOT EXISTS meta_card_upgrades (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        game_player_id INTEGER NOT NULL REFERENCES meta_game_players(id) ON DELETE CASCADE,
+                        card_id INTEGER NOT NULL REFERENCES meta_cards(id),
+                        turn INTEGER NOT NULL DEFAULT 0,
+                        from_level INTEGER NOT NULL DEFAULT 0,
+                        to_level INTEGER NOT NULL DEFAULT 1,
+                        upgrade_type TEXT,
+                        source TEXT,
+                        is_self_upgrade INTEGER NOT NULL DEFAULT 0,
                         win_prob_before REAL,
                         win_prob_after REAL
                     );
@@ -714,8 +741,49 @@ class Database:
                         ON meta_artifact_triggers(artifact_id, round);
                     CREATE INDEX IF NOT EXISTS idx_meta_at_gp
                         ON meta_artifact_triggers(game_player_id);
+                    CREATE INDEX IF NOT EXISTS idx_meta_cu_card
+                        ON meta_card_upgrades(card_id, to_level, turn);
+                    CREATE INDEX IF NOT EXISTS idx_meta_cu_gp
+                        ON meta_card_upgrades(game_player_id);
                     """
                 )
+
+                # Idempotent column migrations for existing databases
+                self._ensure_columns_locked(
+                    "meta_card_catalog",
+                    [
+                        ("is_unique", "INTEGER NOT NULL DEFAULT 0"),
+                        ("continual_upgrade", "INTEGER NOT NULL DEFAULT 0"),
+                        ("upgrade_type", "TEXT"),
+                        ("upgrade_requirement", "TEXT NOT NULL DEFAULT ''"),
+                        ("upgraded_text", "TEXT NOT NULL DEFAULT ''"),
+                    ],
+                )
+                self._ensure_columns_locked(
+                    "meta_game_cards",
+                    [
+                        ("upgrade_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("max_upgrade_level", "INTEGER NOT NULL DEFAULT 0"),
+                        ("first_upgrade_turn", "INTEGER"),
+                        ("upgraded_played_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("first_upgraded_play_turn", "INTEGER"),
+                        ("critic_upgrade_wpa_sum", "REAL"),
+                        ("critic_upgrade_wpa_count", "INTEGER NOT NULL DEFAULT 0"),
+                    ],
+                )
+                self._ensure_columns_locked(
+                    "meta_card_plays",
+                    [("upgrade_level", "INTEGER NOT NULL DEFAULT 0")],
+                )
+
+    def _ensure_columns_locked(self, table: str, columns: list[tuple[str, str]]) -> None:
+        existing = {
+            str(r["name"])
+            for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        for col_name, col_def in columns:
+            if col_name not in existing:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
 
     # ------------------------------------------------------------------
     # Projects & Runs
@@ -4094,13 +4162,19 @@ class Database:
                     health = item.get("health", item.get("hp"))
                     tags = [str(t) for t in (item.get("tags") or []) if t]
                     extra = sanitize_json_value(item.get("extra") or {})
+                    is_unique_raw = item.get("is_unique", item.get("unique", item.get("IsUnique", False)))
+                    continual_raw = item.get("continual_upgrade", item.get("continual", False))
+                    upgrade_type_raw = item.get("upgrade_type")
+                    upgrade_req = str(item.get("upgrade_requirement") or item.get("upgrade_req") or "")
+                    upgraded_txt = str(item.get("upgraded_text") or item.get("upgrade_text") or "")
                     self._conn.execute(
                         """
                         INSERT INTO meta_card_catalog (
                             project_id, manifest_hash, card_id, display_name,
                             mana_cost, faction, card_type, rarity, attack, health,
-                            tags_json, text, extra_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            tags_json, text, extra_json,
+                            is_unique, continual_upgrade, upgrade_type, upgrade_requirement, upgraded_text
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(project_id, manifest_hash, card_id) DO UPDATE SET
                             display_name = excluded.display_name,
                             mana_cost = excluded.mana_cost,
@@ -4111,7 +4185,12 @@ class Database:
                             health = excluded.health,
                             tags_json = excluded.tags_json,
                             text = excluded.text,
-                            extra_json = excluded.extra_json
+                            extra_json = excluded.extra_json,
+                            is_unique = excluded.is_unique,
+                            continual_upgrade = excluded.continual_upgrade,
+                            upgrade_type = excluded.upgrade_type,
+                            upgrade_requirement = excluded.upgrade_requirement,
+                            upgraded_text = excluded.upgraded_text
                         """,
                         (
                             project_id,
@@ -4127,6 +4206,11 @@ class Database:
                             _json_dumps(tags),
                             str(item.get("text") or ""),
                             _json_dumps(extra),
+                            1 if bool(is_unique_raw) else 0,
+                            1 if bool(continual_raw) else 0,
+                            str(upgrade_type_raw) if upgrade_type_raw else None,
+                            upgrade_req,
+                            upgraded_txt,
                         ),
                     )
                     upserted += 1
@@ -4233,6 +4317,14 @@ class Database:
                         ck = play.get("card") or play.get("card_key") or play.get("card_name")
                         if ck:
                             all_card_keys.add(str(ck).strip())
+                for upg in p.get("upgrades") or p.get("upgrade_events") or []:
+                    if isinstance(upg, dict):
+                        ck = upg.get("card") or upg.get("card_key") or upg.get("card_name")
+                        if ck:
+                            all_card_keys.add(str(ck).strip())
+                card_upgs_map = p.get("card_upgrades")
+                if isinstance(card_upgs_map, dict):
+                    all_card_keys.update(str(k).strip() for k in card_upgs_map.keys() if str(k).strip())
                 raw_arts = p.get("artifacts")
                 if isinstance(raw_arts, dict):
                     all_artifact_keys.update(str(k).strip() for k in raw_arts.keys() if str(k).strip())
@@ -4256,6 +4348,7 @@ class Database:
         inserted = 0
         duplicates = 0
         total_plays = 0
+        total_card_upgrades = 0
         total_artifact_triggers = 0
 
         with self._lock:
@@ -4293,6 +4386,7 @@ class Database:
                 seen_manifests: dict[str, int] = {}
                 gp_card_rows: list[tuple[Any, ...]] = []
                 play_rows: list[tuple[Any, ...]] = []
+                card_upgrade_rows: list[tuple[Any, ...]] = []
                 gp_artifact_rows: list[tuple[Any, ...]] = []
                 art_trigger_rows: list[tuple[Any, ...]] = []
 
@@ -4439,6 +4533,11 @@ class Database:
                             lane_raw = play.get("lane")
                             lane = int(lane_raw) if lane_raw is not None else None
                             lane_ctx = str(play["lane_context"]) if play.get("lane_context") else None
+                            upg_lvl_raw = play.get(
+                                "upgrade_level",
+                                play.get("upgrade_tier", play.get("level", 0)),
+                            )
+                            upg_lvl = max(0, int(upg_lvl_raw or 0))
 
                             if play.get("win_prob_before") is not None or play.get("win_prob_after") is not None:
                                 wp_b = self._normalize_win_prob(
@@ -4464,7 +4563,7 @@ class Database:
                                 )
 
                             play_rows.append(
-                                (gp_id, cid, turn, lane, lane_ctx, wp_b, wp_a)
+                                (gp_id, cid, turn, lane, lane_ctx, wp_b, wp_a, upg_lvl)
                             )
                             total_plays += 1
 
@@ -4476,6 +4575,9 @@ class Database:
                                     "lane_mask": 0,
                                     "wpa_sum": 0.0,
                                     "wpa_count": 0,
+                                    "upgraded_played_count": 0,
+                                    "first_upgraded_play_turn": None,
+                                    "max_played_upgrade_level": 0,
                                 },
                             )
                             st["count"] += 1
@@ -4486,6 +4588,133 @@ class Database:
                             if wp_b is not None and wp_a is not None:
                                 st["wpa_sum"] += wp_a - wp_b
                                 st["wpa_count"] += 1
+                            if upg_lvl > 0:
+                                st["upgraded_played_count"] += 1
+                                if upg_lvl > st["max_played_upgrade_level"]:
+                                    st["max_played_upgrade_level"] = upg_lvl
+                                if (
+                                    st["first_upgraded_play_turn"] is None
+                                    or turn < st["first_upgraded_play_turn"]
+                                ):
+                                    st["first_upgraded_play_turn"] = turn
+
+                        # Parse optional per-card upgrade events and/or per-card upgrade summaries
+                        upgrade_stats: dict[str, dict[str, Any]] = {}
+                        for upg in p.get("upgrades") or p.get("upgrade_events") or []:
+                            if not isinstance(upg, dict):
+                                continue
+                            ckey = str(
+                                upg.get("card")
+                                or upg.get("card_key")
+                                or upg.get("card_name")
+                                or ""
+                            ).strip()
+                            if not ckey or ckey not in card_map:
+                                continue
+                            cid = card_map[ckey]
+                            u_turn = int(upg.get("turn", upg.get("round", 0)) or 0)
+                            to_raw = upg.get("to_level", upg.get("new_level", upg.get("level")))
+                            from_raw = upg.get("from_level", upg.get("old_level"))
+                            if to_raw is not None:
+                                to_lvl = max(1, int(to_raw))
+                                from_lvl = max(0, int(from_raw)) if from_raw is not None else max(0, to_lvl - 1)
+                            elif from_raw is not None:
+                                from_lvl = max(0, int(from_raw))
+                                to_lvl = from_lvl + 1
+                            else:
+                                from_lvl = 0
+                                to_lvl = 1
+
+                            u_type = str(upg["upgrade_type"]) if upg.get("upgrade_type") else None
+                            u_src = str(upg["source"]) if upg.get("source") else None
+                            self_raw = upg.get("is_self_upgrade")
+                            if self_raw is None:
+                                is_self = 1 if (
+                                    (u_src and u_src.lower() in ("self", ckey.lower()))
+                                    or (u_type and u_type.lower() == "self")
+                                ) else 0
+                            else:
+                                is_self = 1 if bool(self_raw) else 0
+
+                            if (
+                                upg.get("win_prob_before") is not None
+                                or upg.get("win_prob_after") is not None
+                            ):
+                                uw_b = self._normalize_win_prob(
+                                    upg.get("win_prob_before"),
+                                    value_scale=eff_scale,
+                                    is_raw_value=False,
+                                )
+                                uw_a = self._normalize_win_prob(
+                                    upg.get("win_prob_after"),
+                                    value_scale=eff_scale,
+                                    is_raw_value=False,
+                                )
+                            else:
+                                uw_b = self._normalize_win_prob(
+                                    upg.get("value_before"),
+                                    value_scale=eff_scale,
+                                    is_raw_value=True,
+                                )
+                                uw_a = self._normalize_win_prob(
+                                    upg.get("value_after"),
+                                    value_scale=eff_scale,
+                                    is_raw_value=True,
+                                )
+
+                            card_upgrade_rows.append(
+                                (gp_id, cid, u_turn, from_lvl, to_lvl, u_type, u_src, is_self, uw_b, uw_a)
+                            )
+                            total_card_upgrades += 1
+
+                            ust = upgrade_stats.setdefault(
+                                ckey,
+                                {
+                                    "count": 0,
+                                    "max_level": 0,
+                                    "first_turn": None,
+                                    "wpa_sum": 0.0,
+                                    "wpa_count": 0,
+                                },
+                            )
+                            ust["count"] += 1
+                            if to_lvl > ust["max_level"]:
+                                ust["max_level"] = to_lvl
+                            if u_turn > 0 and (ust["first_turn"] is None or u_turn < ust["first_turn"]):
+                                ust["first_turn"] = u_turn
+                            if uw_b is not None and uw_a is not None:
+                                ust["wpa_sum"] += uw_a - uw_b
+                                ust["wpa_count"] += 1
+
+                        raw_card_upgs = p.get("card_upgrades")
+                        if isinstance(raw_card_upgs, dict):
+                            for ck_raw, u_val in raw_card_upgs.items():
+                                ckey = str(ck_raw).strip()
+                                if not ckey or ckey not in card_map:
+                                    continue
+                                ust = upgrade_stats.setdefault(
+                                    ckey,
+                                    {
+                                        "count": 0,
+                                        "max_level": 0,
+                                        "first_turn": None,
+                                        "wpa_sum": 0.0,
+                                        "wpa_count": 0,
+                                    },
+                                )
+                                if isinstance(u_val, (int, float)) and not isinstance(u_val, bool):
+                                    lvl_i = max(0, int(u_val))
+                                    ust["max_level"] = max(ust["max_level"], lvl_i)
+                                    ust["count"] = max(ust["count"], lvl_i)
+                                elif isinstance(u_val, dict):
+                                    lvl_i = max(0, int(u_val.get("max_upgrade_level", u_val.get("level", 0)) or 0))
+                                    cnt_i = max(0, int(u_val.get("upgrade_count", u_val.get("count", lvl_i)) or 0))
+                                    ust["max_level"] = max(ust["max_level"], lvl_i)
+                                    ust["count"] = max(ust["count"], cnt_i)
+                                    ft = u_val.get("first_upgrade_turn", u_val.get("first_turn"))
+                                    if ft is not None and int(ft) > 0:
+                                        if ust["first_turn"] is None or int(ft) < ust["first_turn"]:
+                                            ust["first_turn"] = int(ft)
 
                         player_cards = (
                             set(deck_counts.keys())
@@ -4494,12 +4723,14 @@ class Database:
                             | set(mk_counts.keys())
                             | set(drawn_counts.keys())
                             | set(play_stats.keys())
+                            | set(upgrade_stats.keys())
                         )
                         for ckey in player_cards:
                             cid = card_map.get(ckey)
                             if cid is None:
                                 continue
                             pst = play_stats.get(ckey)
+                            ust = upgrade_stats.get(ckey)
                             p_count = pst["count"] if pst else 0
                             d_count = max(
                                 drawn_counts.get(ckey, 0),
@@ -4508,6 +4739,15 @@ class Database:
                             )
                             copies = max(deck_counts.get(ckey, 0), d_count, 1)
                             d_wpa = draw_wpa_stats.get(ckey)
+                            max_pl_lvl = pst["max_played_upgrade_level"] if pst else 0
+                            max_upg_lvl = max(max_pl_lvl, ust["max_level"] if ust else 0)
+                            upg_cnt = max(
+                                ust["count"] if ust else 0,
+                                1 if max_upg_lvl > 0 else 0,
+                            )
+                            first_upg_turn = ust["first_turn"] if ust else None
+                            if first_upg_turn is None and pst and pst["first_upgraded_play_turn"] is not None:
+                                first_upg_turn = pst["first_upgraded_play_turn"]
                             gp_card_rows.append(
                                 (
                                     gp_id,
@@ -4524,6 +4764,13 @@ class Database:
                                     pst["wpa_count"] if pst else 0,
                                     d_wpa[0] if d_wpa else None,
                                     d_wpa[1] if d_wpa else 0,
+                                    upg_cnt,
+                                    max_upg_lvl,
+                                    first_upg_turn,
+                                    pst["upgraded_played_count"] if pst else 0,
+                                    pst["first_upgraded_play_turn"] if pst else None,
+                                    ust["wpa_sum"] if (ust and ust["wpa_count"] > 0) else None,
+                                    ust["wpa_count"] if ust else 0,
                                 )
                             )
 
@@ -4709,8 +4956,11 @@ class Database:
                             mulligan_offered, mulligan_kept, drawn_count, played_count,
                             first_turn_played, lane_mask,
                             critic_play_wpa_sum, critic_play_wpa_count,
-                            critic_draw_wpa_sum, critic_draw_wpa_count
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            critic_draw_wpa_sum, critic_draw_wpa_count,
+                            upgrade_count, max_upgrade_level, first_upgrade_turn,
+                            upgraded_played_count, first_upgraded_play_turn,
+                            critic_upgrade_wpa_sum, critic_upgrade_wpa_count
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         gp_card_rows,
                     )
@@ -4718,10 +4968,22 @@ class Database:
                     self._conn.executemany(
                         """
                         INSERT INTO meta_card_plays (
-                            game_player_id, card_id, turn, lane, lane_context, win_prob_before, win_prob_after
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            game_player_id, card_id, turn, lane, lane_context,
+                            win_prob_before, win_prob_after, upgrade_level
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         play_rows,
+                    )
+                if card_upgrade_rows:
+                    self._conn.executemany(
+                        """
+                        INSERT INTO meta_card_upgrades (
+                            game_player_id, card_id, turn, from_level, to_level,
+                            upgrade_type, source, is_self_upgrade,
+                            win_prob_before, win_prob_after
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        card_upgrade_rows,
                     )
                 if gp_artifact_rows:
                     self._conn.executemany(
@@ -4764,6 +5026,7 @@ class Database:
             "inserted": inserted,
             "duplicates": duplicates,
             "total_plays": total_plays,
+            "total_card_upgrades": total_card_upgrades,
             "total_artifact_triggers": total_artifact_triggers,
             "watermark": watermark,
         }
@@ -4794,6 +5057,7 @@ class Database:
             if not proj_ids:
                 return {
                     "deleted_plays": 0,
+                    "deleted_card_upgrades": 0,
                     "deleted_artifact_triggers": 0,
                     "cutoff_ms": cutoff_ms,
                     "projects": [],
@@ -4815,6 +5079,20 @@ class Database:
                     (*proj_ids, cutoff_ms),
                 )
                 deleted = int(cur.rowcount or 0)
+                cur_cu = self._conn.execute(
+                    f"""
+                    DELETE FROM meta_card_upgrades
+                    WHERE game_player_id IN (
+                        SELECT gp.id
+                        FROM meta_game_players gp
+                        JOIN meta_games g ON g.id = gp.game_id
+                        WHERE g.project_id IN ({placeholders})
+                          AND g.played_at < ?
+                    )
+                    """,
+                    (*proj_ids, cutoff_ms),
+                )
+                deleted_cu = int(cur_cu.rowcount or 0)
                 cur_at = self._conn.execute(
                     f"""
                     DELETE FROM meta_artifact_triggers
@@ -4829,11 +5107,12 @@ class Database:
                     (*proj_ids, cutoff_ms),
                 )
                 deleted_at = int(cur_at.rowcount or 0)
-                if deleted > 0 or deleted_at > 0:
+                if deleted > 0 or deleted_cu > 0 or deleted_at > 0:
                     for pid in proj_ids:
                         self._bump_meta_watermark_locked(pid)
         return {
             "deleted_plays": deleted,
+            "deleted_card_upgrades": deleted_cu,
             "deleted_artifact_triggers": deleted_at,
             "cutoff_ms": cutoff_ms,
             "projects": proj_ids,

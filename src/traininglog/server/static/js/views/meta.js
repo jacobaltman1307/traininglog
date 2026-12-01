@@ -9,6 +9,7 @@ import { MetaProgressBar } from "../components/meta_progress.js";
 import { QuadrantChart } from "../components/quadrant_chart.js";
 import { UPlotChart } from "../uplot_chart.js";
 import { ArtifactsMetaPanel, LoadoutsMetaPanel } from "./meta_artifacts_panel.js";
+import { UpgradesMetaPanel } from "./meta_upgrades_panel.js";
 import { html, useEffect, useMemo, useState } from "../../vendor/ui.mjs";
 
 function signedStyle(val, thresh = 0.015) {
@@ -426,15 +427,25 @@ export function MetaView({
       ? withTokenQuery(`/api/meta/artifacts/export?kind=artifacts&format=csv&${filterQueryForExport}`)
       : entity === "loadouts"
         ? withTokenQuery(`/api/meta/artifacts/export?kind=loadouts&format=csv&${filterQueryForExport}`)
-        : withTokenQuery(`/api/meta/export?format=csv&${filterQueryForExport}`);
+        : subTab === "upgrades"
+          ? withTokenQuery(`/api/meta/upgrades/export?format=csv&${filterQueryForExport}`)
+          : withTokenQuery(`/api/meta/export?format=csv&${filterQueryForExport}`);
   const exportJsonHref =
     entity === "artifacts"
       ? withTokenQuery(`/api/meta/artifacts/export?kind=artifacts&format=json&${filterQueryForExport}`)
       : entity === "loadouts"
         ? withTokenQuery(`/api/meta/artifacts/export?kind=loadouts&format=json&${filterQueryForExport}`)
-        : withTokenQuery(`/api/meta/export?format=json&${filterQueryForExport}`);
+        : subTab === "upgrades"
+          ? withTokenQuery(`/api/meta/upgrades/export?format=json&${filterQueryForExport}`)
+          : withTokenQuery(`/api/meta/export?format=json&${filterQueryForExport}`);
   const exportPrefix =
-    entity === "artifacts" ? "meta_artifacts" : entity === "loadouts" ? "meta_loadouts" : "meta_cards";
+    entity === "artifacts"
+      ? "meta_artifacts"
+      : entity === "loadouts"
+        ? "meta_loadouts"
+        : subTab === "upgrades"
+          ? "meta_upgrades"
+          : "meta_cards";
 
   const headerTitle =
     entity === "artifacts"
@@ -467,7 +478,10 @@ export function MetaView({
               ([k, label]) => html`
                 <button
                   class=${`tab-btn ${entity === k ? "active" : ""}`}
-                  onClick=${() => setEntity(k)}
+                  onClick=${() => {
+                    setEntity(k);
+                    if (k !== "cards" && subTab === "upgrades") setSubTab("overview");
+                  }}
                 >
                   ${label}
                 </button>
@@ -644,11 +658,19 @@ export function MetaView({
       ${entity !== "loadouts"
         ? html`
             <div class="tabs">
-              ${[
-                ["overview", "Overview"],
-                ["synergies", "Synergies & Counters"],
-                ["patch_diff", "Patch Diff & Trends"],
-              ].map(
+              ${(entity === "cards"
+                ? [
+                    ["overview", "Overview"],
+                    ["upgrades", "Upgrade Value"],
+                    ["synergies", "Synergies & Counters"],
+                    ["patch_diff", "Patch Diff & Trends"],
+                  ]
+                : [
+                    ["overview", "Overview"],
+                    ["synergies", "Synergies & Counters"],
+                    ["patch_diff", "Patch Diff & Trends"],
+                  ]
+              ).map(
                 ([k, label]) => html`
                   <button
                     class=${`tab-btn ${subTab === k ? "active" : ""}`}
@@ -660,6 +682,18 @@ export function MetaView({
               )}
             </div>
           `
+        : null}
+
+      ${entity === "cards" && subTab === "upgrades" && filtersReady
+        ? html`<${UpgradesMetaPanel}
+            apiQueryStr=${filterQueryForExport}
+            filtersMeta=${filtersMeta}
+            excludeMirrors=${excludeMirrors}
+            search=${search}
+            theme=${theme}
+            refreshNonce=${refreshNonce}
+            onOpenCard=${openDossier}
+          />`
         : null}
 
       ${entity === "artifacts" && filtersReady
